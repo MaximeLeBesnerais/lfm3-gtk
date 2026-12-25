@@ -1,0 +1,12 @@
+[Unit]
+Description=Check LFM3 Ask updates periodically
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+RandomizedDelaySec=10min
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

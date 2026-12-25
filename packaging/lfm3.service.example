@@ -1,6 +1,17 @@
 # Example systemd unit for the local llama-server backend.
 # Copy to /etc/systemd/system/lfm3.service, adjust User/Group and paths, then:
 #   sudo systemctl daemon-reload && sudo systemctl enable --now lfm3
+#
+# Models: the two GGUF files below are provisioned by packaging/download-models.py
+# (user-level, no root, safe to run for install/upgrade; skips existing files):
+#   python3 packaging/download-models.py
+# or, if installed:
+#   sudo install -Dm755 packaging/download-models.py /usr/local/bin/lfm3-provision-models
+#   lfm3-provision-models
+# It auto-detects complete models in /opt/lfm3/models (paths used below) and
+# ~/.local/share/lfm3/models (--model-dir to override), so running it before
+# starting lfm3.service never re-downloads the models in /opt/lfm3/models. If it
+# reports a different model directory, update --model/--spec-draft-model below.
 [Unit]
 Description=LFM3 local LLM service (llama.cpp + DFlash2)
 Documentation=https://docs.liquid.ai/lfm/models/lfm3-1.7b

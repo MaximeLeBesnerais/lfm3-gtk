@@ -73,6 +73,9 @@ pub struct AppConfig {
     /// Per-profile overrides: url/model/temperature/thinking/token budgets.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub profiles: HashMap<String, ProfileOverride>,
+    /// Latest release tag the user chose to ignore ("Ignore until next").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ignored_update_version: String,
 }
 
 impl AppConfig {
@@ -151,6 +154,7 @@ mod tests {
         assert!(cfg.tool_enabled("web_search"));
         cfg.exa_api_key = "example-key".to_string();
         cfg.disabled_tools = vec!["run_terminal".to_string()];
+        cfg.ignored_update_version = "v0.2.0".to_string();
         cfg.profiles.insert(
             "creative".to_string(),
             ProfileOverride {
@@ -164,12 +168,14 @@ mod tests {
         assert_eq!(back.exa_api_key, "example-key");
         assert!(!back.tool_enabled("run_terminal"));
         assert!(back.tool_enabled("web_search"));
+        assert_eq!(back.ignored_update_version, "v0.2.0");
         assert_eq!(back.profiles["creative"].model.as_deref(), Some("other-model"));
         // Minimal / old settings files still parse with safe defaults.
         let legacy: AppConfig =
             serde_json::from_str(r#"{"keep_foreground":true,"allow_all_commands":true}"#).unwrap();
         assert!(legacy.keep_foreground && legacy.allow_all_commands);
         assert!(legacy.exa_api_key.is_empty());
+        assert!(legacy.ignored_update_version.is_empty());
         assert!(legacy.tool_enabled("fetch_url"));
     }
 }

@@ -147,6 +147,12 @@ window.lfm-root.solid-csd {
   padding: 8px 12px;
   border-bottom: 1px solid alpha(@theme_fg_color, 0.12);
 }
+.update-bar {
+  padding: 6px 12px;
+  background-color: alpha(@theme_selected_bg_color, 0.10);
+  border-bottom: 1px solid alpha(@theme_fg_color, 0.10);
+}
+.update-text { font-size: 12px; font-weight: 600; }
 .pane-title {
   font-size: 12px;
   font-weight: 700;
@@ -2768,6 +2774,171 @@ fn render_companion_right(
     }
 }
 
+const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/MaximeLeBesnerais/lfm3-gtk/releases/latest";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    numbers: Vec<u64>,
+    prerelease: Option<String>,
+}
+
+/// Parse a tag/version such as `v0.2.0`, `0.2.0-rc.1` or `v1.2.3+build`.
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let text = raw.trim();
+    let text = text
+        .strip_prefix('v')
+        .or_else(|| text.strip_prefix('V'))
+        .unwrap_or(text);
+    let text = text.split('+').next().unwrap_or(text);
+    let (numbers_part, prerelease) = match text.split_once('-') {
+        Some((numbers, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (numbers, Some(pre.to_string()))
+        }
+        None => (text, None),
+    };
+    if numbers_part.is_empty() {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for part in numbers_part.split('.') {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        numbers.push(part.parse::<u64>().ok()?);
+    }
+    Some(ParsedVersion {
+        numbers,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    for (x, y) in a_parts.iter().zip(b_parts.iter()) {
+        let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
+/// Numeric semver-style comparison; returns None if either version is unparseable.
+fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let left = parse_version(a)?;
+    let right = parse_version(b)?;
+    let width = left.numbers.len().max(right.numbers.len());
+    for i in 0..width {
+        let x = left.numbers.get(i).copied().unwrap_or(0);
+        let y = right.numbers.get(i).copied().unwrap_or(0);
+        if x != y {
+            return Some(x.cmp(&y));
+        }
+    }
+    match (&left.prerelease, &right.prerelease) {
+        (None, None) => Some(Ordering::Equal),
+        (None, Some(_)) => Some(Ordering::Greater),
+        (Some(_), None) => Some(Ordering::Less),
+        (Some(x), Some(y)) => Some(compare_prerelease(x, y)),
+    }
+}
+
+fn latest_is_newer(latest: &str, current: &str) -> bool {
+    matches!(compare_versions(latest, current), Some(std::cmp::Ordering::Greater))
+}
+
+/// Show the update only when the latest release is strictly newer than the
+/// running app and is not the release the user ignored.
+fn update_should_be_shown(latest: &str, current: &str, ignored: Option<&str>) -> bool {
+    if !latest_is_newer(latest, current) {
+        return false;
+    }
+    let Some(ignored) = ignored.map(str::trim).filter(|v| !v.is_empty()) else {
+        return true;
+    };
+    match compare_versions(latest, ignored) {
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(_) => false,
+        None => latest.trim() != ignored,
+    }
+}
+
+fn fetch_latest_release_tag() -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build();
+    let response = agent
+        .get(LATEST_RELEASE_API)
+        .set("User-Agent", &format!("lfm3-gtk/{}", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+    let text = response.into_string().ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tag = json.get("tag_name")?.as_str()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn auto_update_bin() -> PathBuf {
+    config::home_dir()
+        .join(".local")
+        .join("bin")
+        .join("lfm3-auto-update")
+}
+
+fn installed_lfm_version() -> Option<String> {
+    let home = config::home_dir();
+    std::fs::read_to_string(home.join(".local/lib/lfm3/current/VERSION"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn run_auto_update(bin: &std::path::Path, target_version: &str) -> Result<(), String> {
+    if !bin.exists() {
+        return Err(format!("Updater not found at {}", bin.display()));
+    }
+    let output = Command::new(bin)
+        .stdin(Stdio::null())
+        .env("LFM3_UPDATER_GUI", "1")
+        .output()
+        .map_err(|e| format!("Could not start updater: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let out = String::from_utf8_lossy(&output.stdout);
+        let detail = if !err.trim().is_empty() {
+            err.trim()
+        } else {
+            out.trim()
+        };
+        let detail = detail.lines().last().unwrap_or("").trim();
+        if detail.is_empty() {
+            return Err(format!("Updater exited with {}", output.status));
+        }
+        return Err(format!("Update failed: {detail}"));
+    }
+    match installed_lfm_version() {
+        Some(installed) if !latest_is_newer(target_version, &installed) => Ok(()),
+        _ => Err("Update wasn't installed. Please try again.".to_string()),
+    }
+}
+
 fn build_companion(app: &Application) {
     let provider = CssProvider::new();
     provider.load_from_bytes(&glib::Bytes::from_static(CSS.as_bytes()));
@@ -2811,6 +2982,37 @@ fn build_companion(app: &Application) {
     let maximize_button = Button::with_label("Maximize");
     header.append(&maximize_button);
     root.append(&header);
+
+    // Unobtrusive update banner; hidden unless a newer, non-ignored release exists.
+    let update_bar = GtkBox::new(Orientation::Vertical, 4);
+    update_bar.add_css_class("update-bar");
+    update_bar.set_visible(false);
+    let update_row = GtkBox::new(Orientation::Horizontal, 8);
+    let update_label = Label::builder().label("").xalign(0.0).hexpand(true).build();
+    update_label.add_css_class("update-text");
+    update_row.append(&update_label);
+    let restart_button = Button::with_label("Restart");
+    restart_button.add_css_class("smallbtn");
+    restart_button.add_css_class("suggested-action");
+    restart_button.set_visible(false);
+    update_row.append(&restart_button);
+    let download_button = Button::with_label("Download");
+    download_button.add_css_class("smallbtn");
+    update_row.append(&download_button);
+    let ignore_button = Button::with_label("Ignore until next");
+    ignore_button.add_css_class("smallbtn");
+    update_row.append(&ignore_button);
+    update_bar.append(&update_row);
+    let update_status = Label::builder()
+        .label("")
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .build();
+    update_status.add_css_class("note");
+    update_status.set_visible(false);
+    update_bar.append(&update_status);
+    root.append(&update_bar);
 
     let paned = gtk::Paned::new(Orientation::Horizontal);
     paned.set_vexpand(true);
@@ -2994,6 +3196,134 @@ fn build_companion(app: &Application) {
         });
     }
 
+    // Background release check: never touch GTK from the worker thread.
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    {
+        let update_bar = update_bar.clone();
+        let update_label = update_label.clone();
+        let download_button = download_button.clone();
+        let ignore_button = ignore_button.clone();
+        let restart_button = restart_button.clone();
+        let update_status = update_status.clone();
+        let window = window.clone();
+        let ignored_version = companion_settings.ignored_update_version.clone();
+        let current_for_check = current_version.clone();
+        let (check_tx, check_rx) = async_channel::bounded::<Option<String>>(1);
+        std::thread::spawn(move || {
+            let latest = fetch_latest_release_tag();
+            let ignored = if ignored_version.trim().is_empty() {
+                None
+            } else {
+                Some(ignored_version.as_str())
+            };
+            let offer = latest
+                .filter(|version| update_should_be_shown(version, &current_for_check, ignored));
+            let _ = check_tx.send_blocking(offer);
+        });
+        let _ = glib::spawn_future_local(async move {
+            let Ok(Some(version)) = check_rx.recv().await else {
+                return;
+            };
+            let ignored_now = load_settings().ignored_update_version;
+            let ignored = if ignored_now.trim().is_empty() {
+                None
+            } else {
+                Some(ignored_now.as_str())
+            };
+            if !update_should_be_shown(&version, &current_version, ignored) {
+                return;
+            }
+            update_label.set_label(&format!(
+                "Update available: {version} (current v{current_version})"
+            ));
+            update_bar.set_visible(true);
+
+            {
+                let update_bar = update_bar.clone();
+                let update_status = update_status.clone();
+                let version = version.clone();
+                ignore_button.connect_clicked(move |_| {
+                    let mut settings = load_settings();
+                    settings.ignored_update_version = version.clone();
+                    save_settings(&settings);
+                    update_bar.set_visible(false);
+                    update_status.set_visible(false);
+                });
+            }
+            {
+                let download_widget = download_button.clone();
+                let ignore_widget = ignore_button.clone();
+                let restart_widget = restart_button.clone();
+                let status_widget = update_status.clone();
+                let label_widget = update_label.clone();
+                let window_widget = window.clone();
+                let version_widget = version.clone();
+                download_button.connect_clicked(move |_| {
+                    download_widget.set_sensitive(false);
+                    ignore_widget.set_sensitive(false);
+                    status_widget.set_label("Downloading update in the background…");
+                    status_widget.set_visible(true);
+                    let bin = auto_update_bin();
+                    let target_version = version_widget.clone();
+                    let (result_tx, result_rx) =
+                        async_channel::bounded::<Result<(), String>>(1);
+                    std::thread::spawn(move || {
+                        let _ = result_tx.send_blocking(run_auto_update(&bin, &target_version));
+                    });
+                    let download_button = download_widget.clone();
+                    let ignore_button = ignore_widget.clone();
+                    let restart_button = restart_widget.clone();
+                    let update_status = status_widget.clone();
+                    let update_label = label_widget.clone();
+                    let window = window_widget.clone();
+                    let version = version_widget.clone();
+                    let _ = glib::spawn_future_local(async move {
+                        match result_rx.recv().await {
+                            Ok(Ok(())) => {
+                                update_label.set_label(&format!("Update installed: {version}"));
+                                update_status.set_label(
+                                    "Restart LFM3 Companion to use the new version.",
+                                );
+                                download_button.set_visible(false);
+                                ignore_button.set_visible(false);
+                                restart_button.set_visible(true);
+                                {
+                                    let window = window.clone();
+                                    let update_status = update_status.clone();
+                                    restart_button.connect_clicked(move |_| {
+                                        let spawned = std::env::current_exe().and_then(|exe| {
+                                            Command::new(exe)
+                                                .arg("--companion")
+                                                .spawn()
+                                                .map(|_| ())
+                                        });
+                                        match spawned {
+                                            Ok(()) => window.close(),
+                                            Err(err) => update_status
+                                                .set_label(&format!("Could not restart: {err}")),
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                update_status.set_label(&err);
+                                download_button.set_sensitive(true);
+                                ignore_button.set_sensitive(true);
+                            }
+                            Err(_) => {
+                                update_status.set_label(
+                                    "Update failed: updater stopped unexpectedly.",
+                                );
+                                download_button.set_sensitive(true);
+                                ignore_button.set_sensitive(true);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
     window.present();
 }
 
@@ -3128,6 +3458,42 @@ mod tests {
             conversation_ids_newest_first(&events),
             vec!["c".to_string(), "a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn version_comparison_is_numeric_semver() {
+        use std::cmp::Ordering;
+        assert!(latest_is_newer("v0.2.0", "0.1.0"));
+        assert!(latest_is_newer("0.10.0", "0.9.9"));
+        assert!(latest_is_newer("1.0", "0.99.99"));
+        assert!(latest_is_newer("v0.2.0", "v0.2.0-rc.1"));
+        assert!(!latest_is_newer("v0.2.0", "0.2.0"));
+        assert!(!latest_is_newer("v0.1.0", "0.1.0"));
+        assert!(!latest_is_newer("v0.1.9", "0.2.0"));
+        assert!(!latest_is_newer("nightly", "0.1.0"));
+        assert_eq!(
+            compare_versions("v0.2.0+build5", "0.2.0"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_versions("1.0.0-alpha", "1.0.0-alpha.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_versions("1.0.0-alpha.2", "1.0.0-alpha.10"),
+            Some(Ordering::Less)
+        );
+    }
+
+    #[test]
+    fn ignored_update_hides_until_a_newer_release() {
+        assert!(update_should_be_shown("v0.3.0", "0.1.0", None));
+        assert!(!update_should_be_shown("v0.3.0", "0.1.0", Some("v0.3.0")));
+        assert!(!update_should_be_shown("v0.3.0", "0.1.0", Some("0.3.0")));
+        assert!(update_should_be_shown("v0.3.1", "0.1.0", Some("v0.3.0")));
+        assert!(update_should_be_shown("v0.4.0", "0.1.0", Some("v0.3.0")));
+        assert!(!update_should_be_shown("v0.3.0", "0.1.0", Some("v0.4.0")));
+        assert!(!update_should_be_shown("v0.1.0", "0.1.0", None));
     }
 }
 

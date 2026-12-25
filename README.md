@@ -1,5 +1,8 @@
 # lfm3-gtk
 
+Created by [MaximeLeBesnerais](https://github.com/MaximeLeBesnerais), with
+contributions from the LFM3 Ask contributors.
+
 A Spotlight/Raycast-style launcher overlay for the local LFM3-1.7B service
 (`http://127.0.0.1:9931`, llama.cpp + DFlash2), plus a companion app for
 history, actions and settings.
@@ -289,20 +292,112 @@ sudo apt install build-essential cargo libgtk-4-dev libwebkitgtk-6.0-dev \
   libnotify-bin tealdeer fzf ripgrep
 ```
 
+Build and test locally:
+
 ```bash
-cargo build --release
-sudo install -m755 target/release/lfm3-gtk /usr/local/bin/lfm3-gtk
-sudo install -m755 packaging/lfm3-companion /usr/local/bin/lfm3-companion
-install -Dm644 lfm3-gtk.desktop ~/.local/share/applications/lfm3-gtk.desktop
-install -Dm644 packaging/lfm3-companion.desktop ~/.local/share/applications/lfm3-companion.desktop
-update-desktop-database ~/.local/share/applications
+cargo test --locked
+cargo build --release --locked
 ```
+
+For a no-root install, use the binary release installer below (or copy
+`target/release/lfm3-gtk` and the wrappers/desktop entries from `packaging/`
+to `~/.local/bin` and `~/.local/share/applications`, updating `Exec=` paths).
+
+### Binary releases (no root)
+
+Published releases provide `lfm3-linux-x86_64.tar.gz` (binary, wrappers
+`lfm3-companion` and `lfm3-ask`, desktop entries, `packaging/lfm3.service.example`,
+optional `packaging/download-models.py` / updater units, `install.sh`, `VERSION`,
+`LICENSE`, `README.md`) and `SHA256SUMS` on GitHub.
+Download, verify and install under `~/.local`:
+
+```bash
+curl -fsSLO https://github.com/MaximeLeBesnerais/lfm3-gtk/releases/latest/download/lfm3-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/MaximeLeBesnerais/lfm3-gtk/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf lfm3-linux-x86_64.tar.gz
+./lfm3-linux-x86_64/install.sh
+```
+
+The installer unpacks the release into
+`~/.local/lib/lfm3/releases/<tag>-<sha12>`, atomically switches
+`~/.local/lib/lfm3/current` (keeping the previous release for rollback), and
+creates user-level symlinks and desktop entries in `~/.local/bin` and
+`~/.local/share/applications`. `LFM3_RUNTIME`, `XDG_BIN_HOME` and
+`XDG_DATA_HOME` override the target directories.
+
+### Automatic updates
+
+`packaging/lfm3-auto-update` (installed as `~/.local/bin/lfm3-auto-update`) is a
+quiet user-level updater. It checks only GitHub `/releases/latest`, installs
+only strictly newer semver tags, verifies `SHA256SUMS`, validates the archive,
+atomically switches `current`, keeps one previous release, and skips a failed
+release until a newer one is published. Optional user timer units are in
+`packaging/lfm3-auto-update.service` and `packaging/lfm3-auto-update.timer`:
+
+```bash
+install -Dm644 packaging/lfm3-auto-update.service ~/.config/systemd/user/lfm3-auto-update.service
+install -Dm644 packaging/lfm3-auto-update.timer ~/.config/systemd/user/lfm3-auto-update.timer
+systemctl --user daemon-reload
+# Enable once a release is published:
+# systemctl --user enable --now lfm3-auto-update.timer
+```
+
+### Model provisioning
+
+The backend needs two GGUF files from ModelScope/HuggingFace (same repo names):
+
+| Role | File | Size | Source repo |
+|---|---|---|---|
+| Main model | `LFM3-1.7B-QAD-Q4_0.gguf` | 1,049,615,680 bytes (~1.0 GiB) | `LiquidAI/LFM3-1.7B-GGUF` |
+| Drafter (`--spec-draft-model`) | `LFM3-1.7B-DFlash2-Q8_0.gguf` | 368,525,024 bytes (~352 MiB) | `LiquidAI/LFM3-1.7B-DFlash2-GGUF` |
+
+`packaging/download-models.py` is a user-level (no `sudo`) provisioning script
+meant to be run during install/upgrade, before starting `lfm3.service`.
+`install.sh` runs it automatically (set `LFM3_SKIP_MODELS=1` to skip):
+
+```bash
+python3 packaging/download-models.py            # provision / verify both models
+python3 packaging/download-models.py --dry-run  # show plan, URLs and curl commands
+# optional system-wide command name:
+sudo install -Dm755 packaging/download-models.py /usr/local/bin/lfm3-provision-models
+lfm3-provision-models
+```
+
+- **Existing models are never re-downloaded.** It checks each model in
+  `--model-dir` (default `$LFM3_MODEL_DIR` or `$XDG_DATA_HOME/lfm3/models` =
+  `~/.local/share/lfm3/models`), any extra `--search-dir`, and
+  `/opt/lfm3/models` (disable with `--no-system-search`). A file that exists,
+  is non-empty, and matches the expected size (or is a large file with `GGUF`
+  magic) is reported as installed and skipped. If both models already live in
+  `/opt/lfm3/models`, the script prints their paths and exits `0` immediately
+  without any network access.
+- **Automatic mirror selection with fallback.** When something is missing it
+  sends short HEAD-only probes to both sources for each missing model
+  (latency + HTTP availability) and downloads from the fastest reachable one.
+  ModelScope URLs use
+  `https://www.modelscope.cn/models/<repo>/resolve/master/<file>`, HuggingFace
+  URLs use `https://huggingface.co/<repo>/resolve/main/<file>`. Use
+  `--source modelscope` or `--source huggingface` to prefer one explicitly; if
+  it fails, the other source is tried automatically. `--timeout SECONDS`
+  adjusts the HEAD probe timeout.
+- **Resumable and verified.** Downloads use `curl -C -` into
+  `<file>.part` in the target directory, so interrupted downloads resume on
+  the next run (also across mirror fallback). Each finished file is checked for
+  expected size and `GGUF` magic, then atomically renamed to its final name.
+  Partial `.part` files are kept on failure for the next attempt.
+- **Output** lists all candidate URLs, probe results, the selected source and
+  fallback order, the destination paths, and finally the exact paths to use in
+  `lfm3.service`. If it reports `~/.local/share/lfm3/models/...` instead of
+  `/opt/lfm3/models/...`, adjust `--model` and `--spec-draft-model` in the
+  unit to match. `--quiet` suppresses curl's progress output.
 
 Backend: a local `llama-server` (llama.cpp with Vulkan/CUDA) serving LFM3 on
 `http://127.0.0.1:9931` (OpenAI-compatible `/v1/chat/completions`). See
 `packaging/lfm3.service.example` for a systemd unit template — edit the
 `User=`/`Group=` and model paths for your machine. The model files are not
-included; point the unit at your local GGUF(s). XWayland (`DISPLAY=:0`) is
+included; provision them with `packaging/download-models.py` (or point the
+unit at your local GGUF(s)). XWayland (`DISPLAY=:0`) is
 needed for overlay positioning; network is used for weather and Exa web search;
 `crontab` is used by the cron tools.
 
@@ -318,4 +413,5 @@ Debug window positioning with `LFM3_DEBUG_POS=1 lfm3-gtk`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — Copyright (c) 2026 MaximeLeBesnerais and LFM3 Ask contributors. See
+[LICENSE](LICENSE).

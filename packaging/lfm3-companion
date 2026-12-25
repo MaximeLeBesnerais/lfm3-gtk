@@ -1,2 +1,12 @@
 #!/bin/sh
-exec /usr/local/bin/lfm3-gtk --companion "$@"
+# Portable companion launcher: use the sibling release binary when installed
+# from a binary archive, otherwise fall back to lfm3-gtk on PATH.
+self=$0
+if resolved=$(readlink -f -- "$self" 2>/dev/null); then
+    self=$resolved
+fi
+dir=$(CDPATH= cd -P -- "$(dirname -- "$self")" 2>/dev/null && pwd)
+if [ -n "$dir" ] && [ -x "$dir/lfm3-gtk" ]; then
+    exec "$dir/lfm3-gtk" --companion "$@"
+fi
+exec lfm3-gtk --companion "$@"

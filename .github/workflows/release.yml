@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v* tag to build and publish'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cargo \
+            libgtk-4-dev libwebkitgtk-6.0-dev libnotify-bin \
+            desktop-file-utils
+
+      - name: Validate release tag and metadata
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "Release tag must start with v: $TAG" >&2; exit 1 ;;
+          esac
+          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v${CRATE_VERSION}" != "$TAG" ]; then
+            echo "Cargo.toml version v${CRATE_VERSION} does not match tag $TAG" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path("Cargo.toml").read_text())
+          assert data["package"]["license"] == "MIT"
+          license_text = Path("LICENSE").read_text()
+          assert "MIT License" in license_text
+          assert "MaximeLeBesnerais" in license_text
+          PY
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Run Rust tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Validate desktop entries
+        run: |
+          desktop-file-validate lfm3-gtk.desktop
+          desktop-file-validate packaging/lfm3-companion.desktop
+
+      - name: Package binary release
+        run: |
+          set -euo pipefail
+          NAME=lfm3-linux-x86_64
+          ROOT="package/$NAME"
+          rm -rf package dist
+          mkdir -p "$ROOT/packaging" dist
+          install -m755 target/release/lfm3-gtk "$ROOT/lfm3-gtk"
+          install -m755 packaging/lfm3-companion "$ROOT/lfm3-companion"
+          install -m755 packaging/lfm3-ask "$ROOT/lfm3-ask"
+          install -m644 lfm3-gtk.desktop "$ROOT/lfm3-gtk.desktop"
+          install -m644 packaging/lfm3-companion.desktop "$ROOT/lfm3-companion.desktop"
+          install -m644 packaging/lfm3.service.example "$ROOT/packaging/lfm3.service.example"
+          install -m755 packaging/lfm3-auto-update "$ROOT/packaging/lfm3-auto-update"
+          install -m644 packaging/lfm3-auto-update.service "$ROOT/packaging/lfm3-auto-update.service"
+          install -m644 packaging/lfm3-auto-update.timer "$ROOT/packaging/lfm3-auto-update.timer"
+          if [ -f packaging/download-models.py ]; then
+            install -m755 packaging/download-models.py "$ROOT/packaging/download-models.py"
+          fi
+          install -m755 packaging/install.sh "$ROOT/install.sh"
+          install -m644 LICENSE README.md "$ROOT/"
+          printf '%s\n' "$TAG" > "$ROOT/VERSION"
+          tar -C package -czf "dist/$NAME.tar.gz" "$NAME"
+          (cd dist && sha256sum "$NAME.tar.gz" > SHA256SUMS)
+          ls -la dist
+          tar -tzf "dist/$NAME.tar.gz"
+
+      - name: Verify packaged release installs without root
+        run: |
+          set -euo pipefail
+          TEST_HOME=$(mktemp -d)
+          mkdir -p "$TEST_HOME/extract"
+          tar -xzf dist/lfm3-linux-x86_64.tar.gz -C "$TEST_HOME/extract"
+          HOME="$TEST_HOME" XDG_DATA_HOME="$TEST_HOME/.local/share" \
+            XDG_BIN_HOME="$TEST_HOME/.local/bin" \
+            "$TEST_HOME/extract/lfm3-linux-x86_64/install.sh"
+          test -x "$TEST_HOME/.local/bin/lfm3-gtk"
+          test -x "$TEST_HOME/.local/bin/lfm3-companion"
+          test -x "$TEST_HOME/.local/bin/lfm3-ask"
+          test "$(cat "$TEST_HOME/.local/lib/lfm3/current/VERSION")" = "$TAG"
+          test -f "$TEST_HOME/.local/share/applications/lfm3-gtk.desktop"
+          test -f "$TEST_HOME/.local/share/applications/lfm3-companion.desktop"
+          "$TEST_HOME/.local/bin/lfm3-gtk" --help >/dev/null
+          grep -q "$TEST_HOME/.local/bin/lfm3-gtk" \
+            "$TEST_HOME/.local/share/applications/lfm3-gtk.desktop"
+          rm -rf "$TEST_HOME"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/lfm3-linux-x86_64.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" \
+              dist/lfm3-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              --title "LFM3 Ask ${TAG}" \
+              --notes "LFM3 Ask (lfm3-gtk) binary release ${TAG} for Linux x86_64.
+
+          User-level install (no root):
+          \`\`\`sh
+          tar -xzf lfm3-linux-x86_64.tar.gz
+          ./lfm3-linux-x86_64/install.sh
+          \`\`\`
+
+          License: MIT — Copyright (c) 2026 MaximeLeBesnerais and LFM3 Ask contributors."
+          fi

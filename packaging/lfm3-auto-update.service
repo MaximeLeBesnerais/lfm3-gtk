@@ -1,0 +1,10 @@
+[Unit]
+Description=LFM3 Ask quiet user-level updater (GitHub binary releases)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lfm3-auto-update
+Nice=10
+IOSchedulingClass=idle

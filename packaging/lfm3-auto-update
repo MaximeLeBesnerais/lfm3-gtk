@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Quiet user-level LFM3 Ask binary-release updater.
+
+Checks the latest GitHub Release only (never commits), downloads the matching
+Linux x86_64 binary asset + SHA256SUMS, verifies checksums and archive
+structure, validates VERSION/executables/desktop entries, and atomically
+switches the user runtime to the new release. No root privileges are required.
+
+Only strictly newer semver tags are installed. Failures are silent and skip
+the failed release until a newer release is published. The previous release is
+kept as a rollback target.
+
+State and logs live in ~/.cache/lfm3-updater/.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from datetime import datetime
+
+UPSTREAM = "MaximeLeBesnerais/lfm3-gtk"
+REPO_URL = f"https://github.com/{UPSTREAM}"
+API_URL = f"https://api.github.com/repos/{UPSTREAM}"
+HOME = Path.home()
+CACHE = HOME / ".cache" / "lfm3-updater"
+STATE = CACHE / "state.json"
+LOCK = CACHE / "lock"
+LOG = CACHE / "updater.log"
+DOWNLOADS = CACHE / "releases"
+
+RUNTIME = Path(
+    os.environ.get("LFM3_RUNTIME")
+    or HOME / ".local" / "lib" / "lfm3"
+)
+RELEASES = RUNTIME / "releases"
+CURRENT = RUNTIME / "current"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+BIN_DIR = Path(os.environ.get("XDG_BIN_HOME") or HOME / ".local" / "bin")
+APPLICATIONS = DATA / "applications"
+
+
+class ReleaseError(RuntimeError):
+    """Release metadata error, optionally tied to a specific tag."""
+
+    def __init__(self, message: str, tag: str | None = None):
+        super().__init__(message)
+        self.tag = tag
+
+
+def architecture() -> str:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "aarch64"
+    return machine
+
+
+def asset_name() -> str:
+    return f"lfm3-linux-{architecture()}.tar.gz"
+
+
+def parse_version(tag: str):
+    """Return ((major, minor, ...), prerelease-or-None) for tags like v0.2.0."""
+    text = (tag or "").strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    match = re.match(r"^(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$", text)
+    if not match:
+        return None
+    numbers = tuple(int(part) for part in match.group(1).split("."))
+    return numbers, match.group(2)
+
+
+def compare_versions(latest: str, installed: str):
+    """Return 1/0/-1 if latest is newer/equal/older; None if unparseable."""
+    left = parse_version(latest)
+    right = parse_version(installed)
+    if left is None or right is None:
+        return None
+    lnums, lpre = left
+    rnums, rpre = right
+    width = max(len(lnums), len(rnums))
+    lnums += (0,) * (width - len(lnums))
+    rnums += (0,) * (width - len(rnums))
+    if lnums != rnums:
+        return 1 if lnums > rnums else -1
+    if lpre == rpre:
+        return 0
+    if lpre is None:
+        return 1
+    if rpre is None:
+        return -1
+    return 1 if lpre > rpre else -1
+
+
+def installed_version() -> str:
+    try:
+        return (CURRENT / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def log(message: str) -> None:
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        if LOG.exists() and LOG.stat().st_size > 256 * 1024:
+            os.replace(LOG, LOG.with_suffix(".log.1"))
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        with LOG.open("a", encoding="utf-8") as stream:
+            stream.write(f"{stamp} {message}\n")
+    except OSError:
+        pass
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE)
+
+
+def find_tool(name: str, candidates: list[str] | None = None) -> str:
+    for candidate in candidates or []:
+        if Path(candidate).exists():
+            return candidate
+    return shutil.which(name) or name
+
+
+def curl_to(
+    url: str,
+    dest: Path,
+    *,
+    headers: list[str] | None = None,
+    timeout: int = 120,
+) -> None:
+    curl = find_tool("curl", ["/usr/bin/curl"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.unlink(missing_ok=True)
+    cmd = [
+        curl,
+        "-fsSL",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "2",
+        "--connect-timeout",
+        "12",
+        "--max-time",
+        str(timeout),
+    ]
+    for header in headers or []:
+        cmd.extend(["-H", header])
+    cmd.extend(["-o", str(tmp), url])
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 20)
+    if result.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"download failed ({result.returncode}) for {url}")
+    os.replace(tmp, dest)
+
+
+def curl_json(url: str, timeout: int = 25):
+    curl = find_tool("curl", ["/usr/bin/curl"])
+    result = subprocess.run(
+        [
+            curl,
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            str(timeout),
+            "-H",
+            "Accept: application/vnd.github+json",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout + 10,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"curl failed ({result.returncode}) for {url}")
+    return json.loads(result.stdout)
+
+
+def download_asset(asset: dict, dest: Path) -> None:
+    """Download a release asset, trying the direct URL then the API asset endpoint."""
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    errors = []
+    urls = [
+        (str(asset.get("browser_download_url") or ""), None),
+        (
+            str(asset.get("url") or ""),
+            ["Accept: application/octet-stream"],
+        ),
+    ]
+    for url, headers in urls:
+        if not url:
+            continue
+        try:
+            curl_to(url, dest, headers=headers)
+            return
+        except Exception as exc:  # noqa: BLE001 - try fallback URL
+            errors.append(str(exc))
+    raise RuntimeError("could not download release asset: " + "; ".join(errors))
+
+
+def latest_release() -> dict:
+    data = curl_json(f"{API_URL}/releases/latest", timeout=25)
+    if not isinstance(data, dict):
+        raise ReleaseError("unexpected GitHub release response")
+    if data.get("draft") or data.get("prerelease"):
+        raise ReleaseError("latest release is draft/prerelease")
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        raise ReleaseError("release has no tag")
+    assets = {str(a.get("name") or ""): a for a in data.get("assets") or []}
+    want = asset_name()
+    asset = assets.get(want)
+    if not asset:
+        raise ReleaseError(f"release {tag} has no {want} asset", tag=tag)
+    checksums = assets.get("SHA256SUMS")
+    if not checksums:
+        raise ReleaseError(f"release {tag} has no SHA256SUMS asset", tag=tag)
+    return {
+        "tag": tag,
+        "asset": asset,
+        "checksums": checksums,
+        "name": want,
+    }
+
+
+def expected_sha256(text: str, name: str) -> str:
+    for line in text.splitlines():
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line.strip())
+        if match and match.group(2) == name:
+            return match.group(1).lower()
+    raise RuntimeError(f"checksum for {name} not found")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_script(path: Path) -> None:
+    sh = find_tool("sh", ["/bin/sh", "/usr/bin/sh"])
+    result = subprocess.run(
+        [sh, "-n", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"release shell syntax error in {path.name}")
+
+
+def validate_tree(root: Path, tag: str) -> None:
+    required = [
+        "lfm3-gtk",
+        "lfm3-companion",
+        "lfm3-ask",
+        "lfm3-gtk.desktop",
+        "lfm3-companion.desktop",
+        "packaging/lfm3.service.example",
+        "install.sh",
+        "VERSION",
+        "LICENSE",
+        "README.md",
+    ]
+    for rel in required:
+        path = root / rel
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"release archive missing {rel}")
+    executables = ["lfm3-gtk", "lfm3-companion", "lfm3-ask", "install.sh"]
+    for rel in executables:
+        if not os.access(root / rel, os.X_OK):
+            raise RuntimeError(f"release file not executable: {rel}")
+    version = (root / "VERSION").read_text(encoding="utf-8").strip()
+    if version != tag:
+        raise RuntimeError(f"release VERSION mismatch: {version!r} != {tag!r}")
+    for rel in ("lfm3-companion", "lfm3-ask", "install.sh"):
+        validate_script(root / rel)
+    # Run the packaged binary's help path to catch missing shared libraries.
+    binary = root / "lfm3-gtk"
+    try:
+        result = subprocess.run(
+            [str(binary), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=str(root),
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"release binary failed to start: {exc}") from exc
+    if result.returncode != 0 or "Usage:" not in result.stdout:
+        raise RuntimeError("release binary --help check failed")
+    for rel in ("lfm3-gtk.desktop", "lfm3-companion.desktop"):
+        text = (root / rel).read_text(encoding="utf-8")
+        if "Exec=" not in text or "Type=Application" not in text:
+            raise RuntimeError(f"invalid desktop entry: {rel}")
+
+
+def extract_release(archive: Path, tag: str, key: str) -> Path:
+    RELEASES.mkdir(parents=True, exist_ok=True)
+    tmp = RELEASES / f".tmp-{key}"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            members = tar.getmembers()
+            root_resolved = tmp.resolve()
+            for member in members:
+                if member.issym() or member.islnk() or member.isdev():
+                    raise RuntimeError("release archive contains unsupported link/device")
+                target = (tmp / member.name).resolve()
+                if root_resolved not in target.parents and target != root_resolved:
+                    raise RuntimeError("release archive has unsafe path")
+            try:
+                tar.extractall(tmp, members=members, filter="data")
+            except TypeError:
+                tar.extractall(tmp, members=members)
+        entries = [p for p in tmp.iterdir() if not p.name.startswith(".")]
+        if len(entries) == 1 and entries[0].is_dir():
+            root = entries[0]
+        else:
+            root = tmp
+        validate_tree(root, tag)
+        dest = RELEASES / key
+        if dest.exists():
+            shutil.rmtree(dest)
+        os.replace(root, dest)
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        return dest
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def atomic_symlink(target: Path, link: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.exists() and not link.is_symlink():
+        raise RuntimeError(f"refusing to replace non-symlink {link}")
+    tmp = link.with_name(f".{link.name}.new")
+    tmp.unlink(missing_ok=True)
+    tmp.symlink_to(target)
+    os.replace(tmp, link)
+
+
+def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.new")
+    tmp.write_bytes(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def rewrite_desktop(template: str, launcher: Path) -> bytes:
+    lines = []
+    replaced = False
+    for line in template.splitlines():
+        if line.startswith("Exec="):
+            lines.append(f'Exec="{launcher}"')
+            replaced = True
+        else:
+            lines.append(line)
+    if not replaced:
+        raise RuntimeError("desktop template has no Exec= line")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def install_integration() -> None:
+    atomic_symlink(CURRENT / "lfm3-gtk", BIN_DIR / "lfm3-gtk")
+    atomic_symlink(CURRENT / "lfm3-companion", BIN_DIR / "lfm3-companion")
+    atomic_symlink(CURRENT / "lfm3-ask", BIN_DIR / "lfm3-ask")
+    auto_update_script = CURRENT / "packaging" / "lfm3-auto-update"
+    if auto_update_script.is_file():
+        atomic_symlink(auto_update_script, BIN_DIR / "lfm3-auto-update")
+
+    entries = [
+        ("lfm3-gtk.desktop", "lfm3-gtk.desktop", BIN_DIR / "lfm3-gtk"),
+        (
+            "lfm3-companion.desktop",
+            "lfm3-companion.desktop",
+            BIN_DIR / "lfm3-companion",
+        ),
+    ]
+    for template_name, output_name, launcher in entries:
+        template = (CURRENT / template_name).read_text(encoding="utf-8")
+        desktop = rewrite_desktop(template, launcher)
+        atomic_write(APPLICATIONS / output_name, desktop)
+
+    database = shutil.which("update-desktop-database")
+    if database:
+        try:
+            subprocess.run(
+                [database, str(APPLICATIONS)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except Exception:  # noqa: BLE001 - best-effort cache refresh
+            pass
+
+
+def install_release(root: Path, tag: str, digest: str, state: dict) -> None:
+    key = f"{tag}-{digest[:12]}"
+    if CURRENT.exists() and not CURRENT.is_symlink():
+        raise RuntimeError(f"runtime path is not a symlink: {CURRENT}")
+    previous = CURRENT.resolve() if CURRENT.is_symlink() else None
+
+    tmp_link = RUNTIME / ".current.new"
+    tmp_link.unlink(missing_ok=True)
+    tmp_link.symlink_to(Path("releases") / root.name)
+    try:
+        os.replace(tmp_link, CURRENT)
+        install_integration()
+    except Exception:
+        if previous is not None and previous.exists():
+            restore = RUNTIME / ".current.restore"
+            restore.unlink(missing_ok=True)
+            restore.symlink_to(previous)
+            os.replace(restore, CURRENT)
+        else:
+            CURRENT.unlink(missing_ok=True)
+        raise
+
+    # Keep the current release and one previous rollback target.
+    keep = {root.name}
+    if previous is not None and previous.parent == RELEASES:
+        keep.add(previous.name)
+    for child in RELEASES.iterdir():
+        if child.is_dir() and not child.name.startswith(".") and child.name not in keep:
+            shutil.rmtree(child, ignore_errors=True)
+    for child in RELEASES.iterdir():
+        if child.name.startswith(".tmp-"):
+            shutil.rmtree(child, ignore_errors=True)
+
+    state["applied_release"] = tag
+    state["asset_sha256"] = digest
+    state["installed_path"] = str(root)
+    state["failed_release"] = None
+    state["last_success"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    save_state(state)
+    log(f"installed release {tag} ({key})")
+
+
+def record_failed_release(release_key: str) -> None:
+    try:
+        state = load_state()
+        state["failed_release"] = release_key
+        state["last_failure"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        save_state(state)
+    except Exception:  # noqa: BLE001 - updater must stay silent
+        pass
+
+
+def main() -> int:
+    release_key = None
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        lock = LOCK.open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        state = load_state()
+        try:
+            release = latest_release()
+        except ReleaseError as exc:
+            if exc.tag:
+                release_key = f"{exc.tag}:missing-asset"
+                if state.get("failed_release") == release_key:
+                    return 0
+                record_failed_release(release_key)
+            raise
+        tag = release["tag"]
+        asset = release["asset"]
+        name = release["name"]
+        release_key = f"{tag}:{name}:{asset.get('id')}:{asset.get('updated_at')}"
+        if state.get("failed_release") == release_key:
+            return 0
+
+        installed = installed_version()
+        if not installed:
+            log("no installed VERSION; refusing to auto-install (fail closed)")
+            return 0
+        comparison = compare_versions(tag, installed)
+        if comparison is None:
+            log(f"unparseable version comparison: latest={tag!r} installed={installed!r}")
+            return 0
+        if comparison <= 0:
+            return 0
+
+        state["last_attempt"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        save_state(state)
+
+        folder = DOWNLOADS / re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+        checksum_file = folder / "SHA256SUMS"
+        archive = folder / name
+        download_asset(release["checksums"], checksum_file)
+        expected = expected_sha256(checksum_file.read_text(encoding="utf-8"), name)
+        download_asset(asset, archive)
+        actual = sha256_file(archive)
+        if actual != expected:
+            archive.unlink(missing_ok=True)
+            raise RuntimeError(f"checksum mismatch for {name}")
+        root = extract_release(archive, tag, f"{tag}-{actual[:12]}")
+        install_release(root, tag, actual, state)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - updater must stay silent
+        try:
+            if release_key:
+                record_failed_release(release_key)
+            log(f"ignored update {release_key or '?'}: {exc}")
+        except Exception:
+            pass
+        if os.environ.get("LFM3_UPDATER_GUI") == "1":
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
