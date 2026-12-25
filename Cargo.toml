@@ -1,0 +1,18 @@
+[package]
+name = "lfm3-gtk"
+version = "0.1.0"
+edition = "2021"
+description = "GTK4 launcher overlay and local AI assistant for LFM3 (tools, web search, history, companion)"
+license = "MIT"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_14"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
+async-channel = "2"
+pulldown-cmark = "0.13"
+shell-words = "1"
+gdk4-x11 = "0.11"
+x11rb = "0.14"
+webkit6 = "0.6"

@@ -1,0 +1,39 @@
+# Example systemd unit for the local llama-server backend.
+# Copy to /etc/systemd/system/lfm3.service, adjust User/Group and paths, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now lfm3
+[Unit]
+Description=LFM3 local LLM service (llama.cpp + DFlash2)
+Documentation=https://docs.liquid.ai/lfm/models/lfm3-1.7b
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# NOTE: replace with your desktop user/group
+User=CHANGE_ME
+Group=CHANGE_ME
+WorkingDirectory=/opt/lfm3
+ExecStart=/opt/llama.cpp/llama-server \
+  --model /opt/lfm3/models/LFM3-1.7B-QAD-Q4_0.gguf \
+  --spec-draft-model /opt/lfm3/models/LFM3-1.7B-DFlash2-Q8_0.gguf \
+  --spec-type draft-dflash2 \
+  --spec-draft-n-max 4 \
+  --spec-draft-ngl 99 \
+  --n-gpu-layers 99 \
+  --flash-attn on \
+  --ctx-size 16384 \
+  --parallel 1 \
+  --jinja \
+  --chat-template-kwargs '{"enable_thinking":false}' \
+  --host 127.0.0.1 \
+  --port 9931 \
+  --alias lfm3-1.7b \
+  --sleep-idle-seconds 1800
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lfm3
+
+[Install]
+WantedBy=multi-user.target

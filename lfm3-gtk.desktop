@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=LFM3 Ask
+GenericName=Local AI Assistant
+Comment=Ask the local LFM3 model about this computer
+Exec=/usr/local/bin/lfm3-gtk
+Icon=system-search
+Terminal=false
+Categories=Utility;
+Keywords=AI;LLM;assistant;help;commands;
+StartupNotify=false
+StartupWMClass=lfm3-gtk
+NoDisplay=true

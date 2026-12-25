@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LFM3 Companion
+Comment=History, action log and settings for the LFM3 Ask overlay
+Exec=/usr/local/bin/lfm3-companion
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;
+StartupNotify=true

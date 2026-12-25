@@ -1,0 +1,10 @@
+/target/
+*.log
+*.tmp
+*.swp
+.DS_Store
+.idea/
+.vscode/
+# Local config/keys are kept outside the repository (~/.config/lfm3-gtk/)
+config.json
+.env

@@ -1,0 +1,3210 @@
+mod backend;
+mod config;
+
+use backend::{AskResult, Message};
+use gtk4 as gtk;
+use gtk::gio::{self, prelude::AppInfoExt};
+use gtk::glib;
+use gtk::pango;
+use gtk::prelude::*;
+use gtk::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
+    EventControllerFocus, EventControllerKey, GestureClick, Image, Label, Orientation, Overlay,
+    PolicyType, ScrolledWindow, Separator, UriLauncher, Window,
+};
+use webkit6::prelude::WebViewExt;
+use pulldown_cmark::{CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc::SyncSender, Arc};
+use std::time::Duration;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, InputFocus,
+    PropMode,
+};
+
+const APP_ID: &str = "io.github.lfm3ask.Lfm3Ask";
+/// Number of currently open modal dialogs (so focus loss to our own dialog
+/// does not close the overlay).
+static DIALOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+// ---------------------------------------------------------------------------
+// Persistent history, action log and settings (companion app data)
+// ---------------------------------------------------------------------------
+
+const COMPANION_APP_ID: &str = "io.github.lfm3ask.Lfm3Ask.Companion";
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct LogEvent {
+    #[serde(default)]
+    time: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    conversation: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    tps: Option<f64>,
+}
+
+fn data_dir() -> PathBuf {
+    config::data_dir()
+}
+
+fn timestamp_now() -> String {
+    match Command::new("date").args(["+%Y-%m-%d %H:%M:%S"]).output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+fn events_path() -> PathBuf {
+    data_dir().join("events.jsonl")
+}
+
+fn log_event(
+    kind: &str,
+    conversation: Option<&str>,
+    text: &str,
+    note: Option<&str>,
+    tps: Option<f64>,
+) {
+    let dir = data_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let event = LogEvent {
+        time: timestamp_now(),
+        kind: kind.to_string(),
+        conversation: conversation.map(str::to_string),
+        text: text.to_string(),
+        note: note.map(str::to_string),
+        tps,
+    };
+    if let Ok(line) = serde_json::to_string(&event) {
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(events_path())
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+fn load_events() -> Vec<LogEvent> {
+    let Ok(text) = fs::read_to_string(events_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<LogEvent>(line).ok())
+        .collect()
+}
+
+fn load_settings() -> config::AppConfig {
+    config::load()
+}
+
+fn save_settings(settings: &config::AppConfig) {
+    let _ = config::save(settings);
+}
+
+// Fixed-size transparent X11 surface anchored to the bottom-left work area.
+const PANEL_WIDTH: i32 = 700;
+// Input bar sits at ~30% of screen height (its center around 35% from the top).
+const PANEL_TOP_FRACTION: f64 = 0.30;
+// Both the app list and the AI transcript show at most ~7 rows before scrolling.
+const CONTENT_MAX_HEIGHT: i32 = 326;
+
+const CSS: &str = r#"
+window.lfm-root,
+window.lfm-root.background,
+window.lfm-root.background:backdrop,
+window.lfm-root.background:focus,
+window.lfm-root.background:backdrop:focus,
+window.lfm-root.csd,
+window.lfm-root.solid-csd {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  border: none;
+}
+.backdrop { background-color: transparent; }
+.companion-header {
+  padding: 8px 12px;
+  border-bottom: 1px solid alpha(@theme_fg_color, 0.12);
+}
+.pane-title {
+  font-size: 12px;
+  font-weight: 700;
+  opacity: 0.6;
+  padding: 8px 10px 4px 10px;
+}
+.conv-btn {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+.conv-btn:hover { background-color: alpha(@theme_fg_color, 0.08); }
+.conv-title { font-size: 13px; font-weight: 600; }
+.conv-sub { font-size: 11px; opacity: 0.6; }
+.action-row { padding: 3px 2px; font-size: 12px; }
+.action-time { font-size: 11px; opacity: 0.5; }
+.pin {
+  font-size: 10px;
+  opacity: 0.6;
+  padding-right: 4px;
+}
+.allow {
+  font-size: 10px;
+  opacity: 0.75;
+  padding-right: 4px;
+}
+.bar {
+  background-color: @theme_bg_color;
+  border: 1px solid alpha(@theme_fg_color, 0.20);
+  border-radius: 16px;
+  padding: 6px 10px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.38);
+}
+.bar entry {
+  background-color: transparent;
+  background-image: none;
+  border-width: 0;
+  border-style: none;
+  box-shadow: none;
+  font-size: 17px;
+  padding: 8px 6px;
+}
+.bar entry:focus,
+.bar entry:focus-within {
+  outline-style: none;
+  outline-width: 0;
+  box-shadow: none;
+}
+.icon { opacity: 0.55; }
+.speed {
+  font-size: 10px;
+  opacity: 0.45;
+  padding-right: 4px;
+}
+.thinking {
+  font-size: 15px;
+  opacity: 0.9;
+}
+.card {
+  background-color: @theme_bg_color;
+  border: 1px solid alpha(@theme_fg_color, 0.17);
+  border-radius: 16px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.38);
+}
+.messages { padding: 12px; }
+.user {
+  background-color: alpha(@theme_selected_bg_color, 0.18);
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+.pending { opacity: 0.6; }
+.md-p { margin-top: 2px; margin-bottom: 2px; }
+.md-h1 { font-size: 18px; font-weight: 700; margin-top: 6px; }
+.md-h2 { font-size: 16px; font-weight: 700; margin-top: 6px; }
+.md-h3 { font-size: 14px; font-weight: 700; margin-top: 4px; }
+.md-li { margin-top: 1px; margin-bottom: 1px; }
+.md-rule { margin-top: 6px; margin-bottom: 6px; opacity: 0.3; }
+.codeblock {
+  background-color: alpha(@theme_fg_color, 0.07);
+  border: 1px solid alpha(@theme_fg_color, 0.12);
+  border-radius: 10px;
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+.codehead {
+  padding: 4px 8px;
+  border-bottom: 1px solid alpha(@theme_fg_color, 0.08);
+}
+.codelang { font-size: 11px; opacity: 0.55; }
+.codetext { font-family: monospace; font-size: 13px; padding: 8px 10px; }
+.codescroll { background: transparent; }
+.smallbtn { font-size: 11px; padding: 2px 8px; min-height: 0; }
+.runbtn { font-weight: 700; }
+.note { font-size: 11px; opacity: 0.6; }
+.runwarn { font-size: 12px; opacity: 0.75; }
+.error { color: #c01c28; }
+.modebtn {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  min-height: 0;
+  border-radius: 999px;
+  background-color: alpha(@theme_fg_color, 0.10);
+  box-shadow: none;
+}
+.modebtn:hover { background-color: alpha(@theme_fg_color, 0.16); }
+.app-row { padding: 5px 7px; border-radius: 9px; }
+.app-row.selected { background-color: alpha(@theme_selected_bg_color, 0.35); }
+.app-row:hover { background-color: alpha(@theme_fg_color, 0.07); }
+.app-name { font-size: 14px; font-weight: 600; }
+.app-sub { font-size: 11px; opacity: 0.6; }
+.empty { opacity: 0.6; padding: 10px; }
+.dialoginner {
+  background-color: @theme_bg_color;
+  border: 1px solid alpha(@theme_fg_color, 0.18);
+  border-radius: 14px;
+  padding: 16px;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.35);
+}
+.runpreview {
+  background-color: alpha(@theme_fg_color, 0.07);
+  border: 1px solid alpha(@theme_fg_color, 0.12);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.runoutput {
+  background-color: alpha(@theme_fg_color, 0.05);
+  border: 1px solid alpha(@theme_fg_color, 0.10);
+  border-radius: 8px;
+  padding: 8px;
+}
+.runoutput text { font-family: monospace; font-size: 12px; }
+"#;
+
+enum Event {
+    Progress(String),
+    Done {
+        question: String,
+        result: Result<AskResult, String>,
+    },
+}
+
+struct UiConfirm {
+    request: backend::ToolConfirm,
+    reply: SyncSender<bool>,
+}
+
+/// Modal Allow/Deny dialog for state-changing tool calls (terminal commands,
+/// cron edits). The worker thread blocks on `reply` until the user chooses.
+fn show_confirm_dialog(parent: &ApplicationWindow, request: backend::ToolConfirm, reply: SyncSender<bool>) {
+    let dialog = Window::builder()
+        .title(&request.title)
+        .transient_for(parent)
+        .modal(true)
+        .decorated(false)
+        .default_width(600)
+        .resizable(true)
+        .build();
+    dialog.add_css_class("lfm-root");
+    DIALOG_COUNT.fetch_add(1, Ordering::SeqCst);
+    {
+        let parent = parent.clone();
+        dialog.connect_destroy(move |_| {
+            let remaining = DIALOG_COUNT.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            if remaining == 0 {
+                let parent = parent.clone();
+                // Let the WM finish destroying the dialog first, then give focus back.
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if parent.is_visible() {
+                        parent.present();
+                        focus_x11_window(&parent);
+                    }
+                });
+            }
+        });
+    }
+
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+    outer.set_margin_top(36);
+    outer.set_margin_bottom(36);
+    outer.set_margin_start(36);
+    outer.set_margin_end(36);
+
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("dialoginner");
+
+    let title = Label::builder().label(&request.title).xalign(0.0).build();
+    title.add_css_class("md-h2");
+    card.append(&title);
+
+    let preview = GtkBox::new(Orientation::Vertical, 0);
+    preview.add_css_class("runpreview");
+    let detail = Label::builder()
+        .label(&request.detail)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::Char)
+        .selectable(true)
+        .xalign(0.0)
+        .build();
+    detail.add_css_class("codetext");
+    preview.append(&detail);
+    card.append(&preview);
+
+    let warning = Label::builder()
+        .label("The AI requested this action. Allow it only if you asked for it.")
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    warning.add_css_class("runwarn");
+    card.append(&warning);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let deny_button = Button::with_label("Deny");
+    let allow_button = Button::with_label("Allow");
+    allow_button.add_css_class("destructive-action");
+    buttons.append(&deny_button);
+    buttons.append(&allow_button);
+    card.append(&buttons);
+
+    outer.append(&card);
+    dialog.set_child(Some(&outer));
+
+    let reply_deny = reply.clone();
+    let reply_allow = reply.clone();
+    let reply_esc = reply.clone();
+    {
+        let dialog = dialog.clone();
+        deny_button.connect_clicked(move |_| {
+            let _ = reply_deny.send(false);
+            dialog.close();
+        });
+    }
+    {
+        let dialog = dialog.clone();
+        allow_button.connect_clicked(move |_| {
+            let _ = reply_allow.send(true);
+            dialog.close();
+        });
+    }
+
+    let keys = EventControllerKey::new();
+    let dialog_for_key = dialog.clone();
+    keys.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            let _ = reply_esc.send(false);
+            dialog_for_key.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
+
+    dialog.present();
+    set_x11_above(&dialog);
+}
+
+/// Small settings dialog opened by typing `/settings` in the input bar.
+/// Lets the user change the Exa API key and enable/disable built-in tools.
+fn show_settings_dialog(parent: &ApplicationWindow) {
+    let cfg = load_settings();
+    let dialog = Window::builder()
+        .title("LFM3 Settings")
+        .transient_for(parent)
+        .modal(true)
+        .decorated(false)
+        .default_width(640)
+        .resizable(true)
+        .build();
+    dialog.add_css_class("lfm-root");
+    DIALOG_COUNT.fetch_add(1, Ordering::SeqCst);
+    {
+        let parent = parent.clone();
+        dialog.connect_destroy(move |_| {
+            let remaining = DIALOG_COUNT.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            if remaining == 0 {
+                let parent = parent.clone();
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if parent.is_visible() {
+                        parent.present();
+                        focus_x11_window(&parent);
+                    }
+                });
+            }
+        });
+    }
+
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+    outer.set_margin_top(28);
+    outer.set_margin_bottom(28);
+    outer.set_margin_start(28);
+    outer.set_margin_end(28);
+
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("dialoginner");
+
+    let title = Label::builder().label("Settings").xalign(0.0).build();
+    title.add_css_class("md-h2");
+    card.append(&title);
+
+    let config_note = Label::builder()
+        .label(format!(
+            "Saved to {}",
+            config::config_path().display()
+        ))
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    config_note.add_css_class("note");
+    card.append(&config_note);
+
+    // Exa API key
+    let key_title = Label::builder()
+        .label("Exa API key (web_search)")
+        .xalign(0.0)
+        .build();
+    key_title.add_css_class("md-h3");
+    card.append(&key_title);
+
+    let key_entry = Entry::new();
+    key_entry.set_visibility(false);
+    key_entry.set_text(&cfg.exa_api_key);
+    if cfg.exa_api_key.is_empty() && std::env::var_os("EXA_API_KEY").is_some() {
+        key_entry.set_placeholder_text(Some(
+            "Using EXA_API_KEY environment variable (leave blank to keep it)",
+        ));
+    } else {
+        key_entry.set_placeholder_text(Some(
+            "Paste Exa API key (leave blank to clear / use env var)",
+        ));
+    }
+    card.append(&key_entry);
+    let key_note = Label::builder()
+        .label("Used only by the web_search tool for local Exa requests; stored in config.json (chmod 600).")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    key_note.add_css_class("note");
+    card.append(&key_note);
+
+    // Tools
+    let tools_title = Label::builder().label("Tools").xalign(0.0).build();
+    tools_title.add_css_class("md-h3");
+    card.append(&tools_title);
+
+    let tools_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .max_content_height(280)
+        .min_content_height(120)
+        .propagate_natural_height(true)
+        .build();
+    let tools_box = GtkBox::new(Orientation::Vertical, 4);
+    let mut tool_checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+    for (name, desc) in backend::tool_catalog() {
+        let check = gtk::CheckButton::with_label(&format!("{name} — {desc}"));
+        check.set_active(cfg.tool_enabled(&name));
+        check.set_tooltip_text(Some(&format!("{name}: {desc}")));
+        check.set_halign(Align::Start);
+        tools_box.append(&check);
+        tool_checks.push((name, check));
+    }
+    tools_scroll.set_child(Some(&tools_box));
+    card.append(&tools_scroll);
+    let tools_note = Label::builder()
+        .label("Unchecked tools are hidden from the model and refused by the app. Changes apply to the next question.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    tools_note.add_css_class("note");
+    card.append(&tools_note);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel_button = Button::with_label("Cancel");
+    let save_button = Button::with_label("Save");
+    save_button.add_css_class("suggested-action");
+    buttons.append(&cancel_button);
+    buttons.append(&save_button);
+    card.append(&buttons);
+
+    outer.append(&card);
+    dialog.set_child(Some(&outer));
+
+    {
+        let dialog = dialog.clone();
+        cancel_button.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        let key_entry = key_entry.clone();
+        let tool_checks = tool_checks.clone();
+        save_button.connect_clicked(move |_| {
+            let mut settings = load_settings();
+            settings.exa_api_key = key_entry.text().trim().to_string();
+            settings.disabled_tools = tool_checks
+                .iter()
+                .filter(|(_, check)| !check.is_active())
+                .map(|(name, _)| name.clone())
+                .collect();
+            save_settings(&settings);
+            dialog.close();
+        });
+    }
+
+    let keys = EventControllerKey::new();
+    let dialog_for_key = dialog.clone();
+    keys.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            dialog_for_key.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
+
+    dialog.present();
+    set_x11_above(&dialog);
+}
+
+#[derive(Default)]
+struct ChatState {
+    history: Vec<Message>,
+    busy: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Markdown -> GTK widgets
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum MdBlock {
+    Paragraph(String),
+    Heading { level: u8, text: String },
+    ListItem { indent: usize, marker: String, text: String },
+    Code { lang: String, code: String },
+    Rule,
+}
+
+struct ListState {
+    ordered: bool,
+    next: u64,
+}
+
+/// Marker + indentation for the next item of the innermost open list.
+fn next_list_marker(list_stack: &mut [ListState]) -> (usize, String) {
+    let indent = list_stack.len().saturating_sub(1);
+    let marker = match list_stack.last_mut() {
+        Some(state) if state.ordered => {
+            let marker = format!("{}.", state.next);
+            state.next += 1;
+            marker
+        }
+        _ => "•".to_string(),
+    };
+    (indent, marker)
+}
+
+fn escape_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn heading_number(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn parse_markdown(md: &str) -> Vec<MdBlock> {
+    let mut blocks = Vec::new();
+    let mut inline = String::new();
+    let mut in_code: Option<(String, String)> = None;
+    let mut list_stack: Vec<ListState> = Vec::new();
+    let mut item_stack: Vec<Option<String>> = Vec::new();
+    let mut current_heading: u8 = 1;
+    let mut link_stack: Vec<bool> = Vec::new();
+
+    for event in Parser::new_ext(md, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            MdEvent::Start(tag) => match tag {
+                Tag::Paragraph | Tag::BlockQuote(_) => inline.clear(),
+                Tag::Heading { level, .. } => {
+                    inline.clear();
+                    current_heading = heading_number(level);
+                }
+                Tag::CodeBlock(kind) => {
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(info) => info
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    in_code = Some((lang, String::new()));
+                }
+                Tag::List(start) => {
+                    // Tight list items can have inline text before a nested list.
+                    if let Some(Some(top)) = item_stack.last_mut() {
+                        let text = inline.trim();
+                        if !text.is_empty() {
+                            if !top.is_empty() {
+                                top.push(' ');
+                            }
+                            top.push_str(text);
+                        }
+                    }
+                    inline.clear();
+                    // A parent item that contains a nested list must be emitted
+                    // BEFORE the nested children (otherwise the children would
+                    // render above their parent). Mark it as emitted so its
+                    // closing TagEnd::Item does not emit it a second time.
+                    if let Some(top) = item_stack.last_mut() {
+                        if let Some(text) = top.take() {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                let (indent, marker) = next_list_marker(&mut list_stack);
+                                blocks.push(MdBlock::ListItem {
+                                    indent,
+                                    marker,
+                                    text: trimmed.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    list_stack.push(ListState {
+                        ordered: start.is_some(),
+                        next: start.unwrap_or(1),
+                    });
+                }
+                Tag::Item => {
+                    // Flush any tight-list inline text into the previous item.
+                    if let Some(Some(top)) = item_stack.last_mut() {
+                        let text = inline.trim();
+                        if !text.is_empty() {
+                            if !top.is_empty() {
+                                top.push(' ');
+                            }
+                            top.push_str(text);
+                        }
+                    }
+                    inline.clear();
+                    item_stack.push(Some(String::new()));
+                }
+                Tag::Emphasis => inline.push_str("<i>"),
+                Tag::Strong => inline.push_str("<b>"),
+                Tag::Strikethrough => inline.push_str("<s>"),
+                Tag::Link { dest_url, .. } => {
+                    let url = dest_url.as_ref();
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        inline.push_str(&format!("<a href=\"{}\">", escape_markup(url)));
+                        link_stack.push(true);
+                    } else {
+                        link_stack.push(false);
+                    }
+                }
+                _ => {}
+            },
+            MdEvent::End(tag) => match tag {
+                TagEnd::Paragraph => {
+                    let text = inline.trim().to_string();
+                    inline.clear();
+                    if let Some(Some(item)) = item_stack.last_mut() {
+                        if !item.is_empty() && !text.is_empty() {
+                            item.push(' ');
+                        }
+                        item.push_str(&text);
+                    } else if !text.is_empty() {
+                        blocks.push(MdBlock::Paragraph(text));
+                    }
+                }
+                TagEnd::Heading(_) => {
+                    let text = inline.trim().to_string();
+                    inline.clear();
+                    if !text.is_empty() {
+                        blocks.push(MdBlock::Heading {
+                            level: current_heading,
+                            text,
+                        });
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    if let Some((lang, code)) = in_code.take() {
+                        blocks.push(MdBlock::Code {
+                            lang,
+                            code: code.trim_end_matches('\n').to_string(),
+                        });
+                    }
+                }
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                }
+                TagEnd::Item => {
+                    // Tight list items have no Paragraph wrapper: their text is
+                    // still in `inline` (or inside a code span), so merge it in.
+                    // `None` means the item was already emitted when its nested
+                    // list started.
+                    match item_stack.pop() {
+                        Some(Some(mut text)) => {
+                            let trailing = inline.trim();
+                            if !trailing.is_empty() {
+                                if !text.is_empty() {
+                                    text.push(' ');
+                                }
+                                text.push_str(trailing);
+                            }
+                            inline.clear();
+                            let (indent, marker) = next_list_marker(&mut list_stack);
+                            blocks.push(MdBlock::ListItem {
+                                indent,
+                                marker,
+                                text: text.trim().to_string(),
+                            });
+                        }
+                        _ => {
+                            inline.clear();
+                        }
+                    }
+                }
+                TagEnd::Emphasis => inline.push_str("</i>"),
+                TagEnd::Strong => inline.push_str("</b>"),
+                TagEnd::Strikethrough => inline.push_str("</s>"),
+                TagEnd::Link => {
+                    if link_stack.pop() == Some(true) {
+                        inline.push_str("</a>");
+                    }
+                }
+                _ => {}
+            },
+            MdEvent::Text(text) => {
+                if let Some((_, code)) = in_code.as_mut() {
+                    code.push_str(&text);
+                } else {
+                    inline.push_str(&escape_markup(&text));
+                }
+            }
+            MdEvent::Code(code) => {
+                inline.push_str("<tt>");
+                inline.push_str(&escape_markup(&code));
+                inline.push_str("</tt>");
+            }
+            MdEvent::Html(html) | MdEvent::InlineHtml(html) => {
+                inline.push_str(&escape_markup(&html));
+            }
+            MdEvent::SoftBreak => inline.push(' '),
+            MdEvent::HardBreak => inline.push('\n'),
+            MdEvent::Rule => blocks.push(MdBlock::Rule),
+            _ => {}
+        }
+    }
+    if let Some((lang, code)) = in_code.take() {
+        blocks.push(MdBlock::Code {
+            lang,
+            code: code.trim_end_matches('\n').to_string(),
+        });
+    }
+    if !inline.trim().is_empty() {
+        blocks.push(MdBlock::Paragraph(inline.trim().to_string()));
+    }
+    blocks
+}
+
+fn markup_label(markup: &str, classes: &[&str]) -> Label {
+    let label = Label::new(None);
+    label.set_use_markup(true);
+    label.set_markup(markup);
+    label.set_wrap(true);
+    label.set_wrap_mode(pango::WrapMode::WordChar);
+    label.set_selectable(true);
+    label.set_xalign(0.0);
+    label.set_halign(Align::Fill);
+    label.set_hexpand(true);
+    for class in classes {
+        label.add_css_class(class);
+    }
+    label.connect_activate_link(|_, uri| {
+        if uri.starts_with("http://") || uri.starts_with("https://") {
+            let launcher = UriLauncher::new(uri);
+            launcher.launch(None::<&Window>, None::<&gio::Cancellable>, |_| {});
+        }
+        glib::Propagation::Stop
+    });
+    label
+}
+
+fn is_shell_lang(lang: &str) -> bool {
+    matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "" | "bash" | "sh" | "shell" | "zsh" | "console" | "shellsession" | "terminal"
+    )
+}
+
+/// Strip shell prompts like "$ " so the Run button executes clean commands.
+fn clean_command_for_run(code: &str) -> String {
+    code.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("$ ") {
+                rest.to_string()
+            } else if let Some(rest) = trimmed.strip_prefix("> ") {
+                rest.to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn code_block_widget(lang: &str, code: &str, parent: &ApplicationWindow) -> GtkBox {
+    let wrapper = GtkBox::new(Orientation::Vertical, 0);
+    wrapper.add_css_class("codeblock");
+
+    let header = GtkBox::new(Orientation::Horizontal, 6);
+    header.add_css_class("codehead");
+    let lang_label = Label::builder()
+        .label(if lang.is_empty() { "code" } else { lang })
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    lang_label.add_css_class("codelang");
+    header.append(&lang_label);
+
+    let copy_button = Button::builder().label("Copy").build();
+    copy_button.add_css_class("flat");
+    copy_button.add_css_class("smallbtn");
+    {
+        let code = code.to_string();
+        copy_button.connect_clicked(move |button| {
+            if let Some(display) = gtk::gdk::Display::default() {
+                display.clipboard().set_text(&code);
+                button.set_label("Copied");
+                let button = button.clone();
+                glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+                    button.set_label("Copy");
+                });
+            }
+        });
+    }
+    header.append(&copy_button);
+
+    if is_shell_lang(lang) && !code.trim().is_empty() {
+        let run_button = Button::builder().label("Run…").build();
+        run_button.add_css_class("smallbtn");
+        run_button.add_css_class("runbtn");
+        let command = clean_command_for_run(code);
+        let parent = parent.clone();
+        run_button.connect_clicked(move |_| {
+            if !command.is_empty() {
+                let auto_run = load_settings().allow_all_commands;
+                show_run_dialog(&parent, &command, auto_run);
+            }
+        });
+        header.append(&run_button);
+    }
+    wrapper.append(&header);
+
+    let code_label = Label::builder()
+        .label(code)
+        .wrap(false)
+        .selectable(true)
+        .xalign(0.0)
+        .halign(Align::Start)
+        .build();
+    code_label.add_css_class("codetext");
+    let code_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::Never)
+        .child(&code_label)
+        .build();
+    code_scroll.add_css_class("codescroll");
+    wrapper.append(&code_scroll);
+    wrapper
+}
+
+fn render_markdown_into(container: &GtkBox, markdown: &str, parent: &ApplicationWindow) {
+    for block in parse_markdown(markdown) {
+        match block {
+            MdBlock::Paragraph(markup) => {
+                container.append(&markup_label(&markup, &["md-p"]));
+            }
+            MdBlock::Heading { level, text } => {
+                let class = match level {
+                    1 => "md-h1",
+                    2 => "md-h2",
+                    3 => "md-h3",
+                    _ => "md-h3",
+                };
+                container.append(&markup_label(&text, &[class]));
+            }
+            MdBlock::ListItem {
+                indent,
+                marker,
+                text,
+            } => {
+                let markup = format!("<b>{}</b> {}", escape_markup(&marker), text);
+                let label = markup_label(&markup, &["md-li"]);
+                label.set_margin_start(4 + (indent.min(4) as i32) * 16);
+                container.append(&label);
+            }
+            MdBlock::Code { lang, code } => {
+                container.append(&code_block_widget(&lang, &code, parent));
+            }
+            MdBlock::Rule => {
+                let separator = Separator::new(Orientation::Horizontal);
+                separator.add_css_class("md-rule");
+                container.append(&separator);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit, user-confirmed command execution
+// ---------------------------------------------------------------------------
+
+struct RunOutcome {
+    code: Option<i32>,
+    output: String,
+    timed_out: bool,
+}
+
+impl RunOutcome {
+    fn status_line(&self) -> String {
+        if self.timed_out {
+            "Timed out after 30 s".to_string()
+        } else {
+            match self.code {
+                Some(0) => "Success (exit code 0)".to_string(),
+                Some(code) => format!("Finished with exit code {code}"),
+                None => "Terminated by a signal".to_string(),
+            }
+        }
+    }
+}
+
+fn truncate_output(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(max_chars)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("...[output truncated; showing last {max_chars} characters]\n{tail}")
+    }
+}
+
+fn execute_shell_command(command: &str) -> RunOutcome {
+    let home = config::home_dir();
+    let result = Command::new("timeout")
+        .arg("30s")
+        .arg("bash")
+        .arg("-lc")
+        .arg(command)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .output();
+    match result {
+        Ok(output) => {
+            let code = output.status.code();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = String::new();
+            if !stdout.trim().is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let timed_out = code == Some(124);
+            RunOutcome {
+                code,
+                output: truncate_output(combined.trim_end(), 6000),
+                timed_out,
+            }
+        }
+        Err(e) => RunOutcome {
+            code: None,
+            output: format!("Failed to start command: {e}"),
+            timed_out: false,
+        },
+    }
+}
+
+/// Confirmation + result dialog. Normally a user click on "Run" executes the
+/// command; in "allow all" mode (`auto_run`) clicking the code block's Run…
+/// button starts the command right away and the dialog only shows its output.
+/// The model can never trigger this.
+fn show_run_dialog(parent: &ApplicationWindow, command: &str, auto_run: bool) {
+    let dialog = Window::builder()
+        .title(if auto_run {
+            "Running command"
+        } else {
+            "Run command?"
+        })
+        .transient_for(parent)
+        .modal(true)
+        .decorated(false)
+        .default_width(600)
+        .resizable(true)
+        .build();
+    dialog.add_css_class("lfm-root");
+    DIALOG_COUNT.fetch_add(1, Ordering::SeqCst);
+    {
+        let parent = parent.clone();
+        dialog.connect_destroy(move |_| {
+            let remaining = DIALOG_COUNT.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            if remaining == 0 {
+                let parent = parent.clone();
+                // Let the WM finish destroying the dialog first, then give focus back.
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if parent.is_visible() {
+                        parent.present();
+                        focus_x11_window(&parent);
+                    }
+                });
+            }
+        });
+    }
+
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+    outer.set_margin_top(36);
+    outer.set_margin_bottom(36);
+    outer.set_margin_start(36);
+    outer.set_margin_end(36);
+
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("dialoginner");
+
+    let title = Label::builder()
+        .label(if auto_run {
+            "Running command…"
+        } else {
+            "Run this command?"
+        })
+        .xalign(0.0)
+        .build();
+    title.add_css_class("md-h2");
+    card.append(&title);
+
+    let preview = GtkBox::new(Orientation::Vertical, 0);
+    preview.add_css_class("runpreview");
+    let preview_label = Label::builder()
+        .label(command)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::Char)
+        .selectable(true)
+        .xalign(0.0)
+        .build();
+    preview_label.add_css_class("codetext");
+    preview.append(&preview_label);
+    card.append(&preview);
+
+    let warning = Label::builder()
+        .label(
+            "This runs in a non-interactive shell as your user with a 30 s timeout. \
+Commands that need a terminal, sudo, or confirmation may fail. The AI did not run this — you are.",
+        )
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    warning.add_css_class("runwarn");
+    card.append(&warning);
+
+    let status_label = Label::builder().xalign(0.0).wrap(true).build();
+    status_label.add_css_class("note");
+    status_label.set_visible(false);
+    card.append(&status_label);
+
+    let output_label = Label::builder()
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .selectable(true)
+        .xalign(0.0)
+        .build();
+    output_label.add_css_class("codetext");
+    let output_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .max_content_height(260)
+        .propagate_natural_height(true)
+        .child(&output_label)
+        .build();
+    output_scroll.add_css_class("runoutput");
+    output_scroll.set_visible(false);
+    card.append(&output_scroll);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel_button = Button::with_label("Cancel");
+    let run_button = Button::with_label("Run");
+    run_button.add_css_class("destructive-action");
+    buttons.append(&cancel_button);
+    buttons.append(&run_button);
+    card.append(&buttons);
+
+    outer.append(&card);
+    dialog.set_child(Some(&outer));
+
+    {
+        let dialog = dialog.clone();
+        cancel_button.connect_clicked(move |_| dialog.close());
+    }
+
+    let start_run: Rc<dyn Fn()> = {
+        let run_for_click = run_button.clone();
+        let cancel_button = cancel_button.clone();
+        let status_label = status_label.clone();
+        let output_label = output_label.clone();
+        let output_scroll = output_scroll.clone();
+        let command = command.to_string();
+        Rc::new(move || {
+            run_for_click.set_sensitive(false);
+            cancel_button.set_label("Close");
+            status_label.set_label("Running…");
+            status_label.set_visible(true);
+            let command_for_thread = command.clone();
+            let (tx, rx) = async_channel::bounded::<RunOutcome>(1);
+            std::thread::spawn(move || {
+                let outcome = execute_shell_command(&command_for_thread);
+                let _ = tx.send_blocking(outcome);
+            });
+            let status_label = status_label.clone();
+            let output_label = output_label.clone();
+            let output_scroll = output_scroll.clone();
+            let run_button = run_for_click.clone();
+            let _ = glib::spawn_future_local(async move {
+                if let Ok(outcome) = rx.recv().await {
+                    status_label.set_label(&outcome.status_line());
+                    let text = if outcome.output.trim().is_empty() {
+                        "(no output)".to_string()
+                    } else {
+                        outcome.output
+                    };
+                    output_label.set_label(&text);
+                    output_scroll.set_visible(true);
+                    run_button.set_visible(false);
+                }
+            });
+        })
+    };
+    {
+        let start_run = start_run.clone();
+        run_button.connect_clicked(move |_| start_run());
+    }
+    if auto_run {
+        start_run();
+    }
+
+    dialog.present();
+    set_x11_above(&dialog);
+}
+
+/// Show a local HTML search-results report (from the Exa `web_search` tool)
+/// in a WebKit window. The overlay stays open while the viewer exists (via
+/// DIALOG_COUNT) and gets focus back when the viewer is closed.
+fn show_search_report(app: &Application, overlay: &ApplicationWindow, path: &str) {
+    let html = match fs::read_to_string(path) {
+        Ok(html) => html,
+        Err(err) => {
+            eprintln!("Could not read search report {path}: {err}");
+            return;
+        }
+    };
+    let window = Window::builder()
+        .application(app)
+        .title("LFM3 Web Results")
+        .default_width(980)
+        .default_height(720)
+        .build();
+    let webview = webkit6::WebView::new();
+    if let Some(settings) = WebViewExt::settings(&webview) {
+        settings.set_enable_javascript(false);
+    }
+    webview.load_html(&html, None);
+    window.set_child(Some(&webview));
+    DIALOG_COUNT.fetch_add(1, Ordering::SeqCst);
+    let cleaned_up = Rc::new(Cell::new(false));
+    let cleanup: Rc<dyn Fn()> = {
+        let overlay = overlay.clone();
+        let cleaned_up = cleaned_up.clone();
+        Rc::new(move || {
+            if cleaned_up.replace(true) {
+                return;
+            }
+            DIALOG_COUNT.fetch_sub(1, Ordering::SeqCst);
+            let overlay = overlay.clone();
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                overlay.set_visible(true);
+                overlay.present();
+                focus_x11_window(&overlay);
+            });
+        })
+    };
+    {
+        let cleanup = cleanup.clone();
+        window.connect_close_request(move |_| {
+            cleanup();
+            glib::Propagation::Proceed
+        });
+    }
+    window.connect_destroy(move |_| cleanup());
+    let keys = EventControllerKey::new();
+    let window_for_key = window.clone();
+    keys.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            window_for_key.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+    // Hide the transparent full-screen overlay while the results window is
+    // open so it cannot sit on top of / intercept clicks on the HTML page.
+    if overlay.is_visible() {
+        overlay.set_visible(false);
+    }
+    window.present();
+    set_x11_above(&window);
+}
+
+// ---------------------------------------------------------------------------
+// X11 window helpers
+// ---------------------------------------------------------------------------
+
+/// Re-activate and focus the overlay window after a modal dialog closes.
+fn focus_x11_window<W: IsA<Window>>(window: &W) {
+    let window: &Window = window.upcast_ref();
+    let Some(surface) = window.surface() else {
+        return;
+    };
+    let Ok(x11_surface) = surface.downcast::<gdk4_x11::X11Surface>() else {
+        return;
+    };
+    let xid = x11_surface.xid();
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return;
+    };
+    let _ = conn.set_input_focus(InputFocus::PARENT, xid as u32, x11rb::CURRENT_TIME);
+    if let Ok(cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
+        if let Ok(reply) = cookie.reply() {
+            let event = ClientMessageEvent::new(32, xid as u32, reply.atom, [1, 0, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                screen.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            );
+        }
+    }
+    let _ = conn.flush();
+}
+
+/// Ask the window manager to keep a dialog above the always-on-top overlay.
+fn set_x11_above(window: &Window) {
+    let Some(surface) = window.surface() else {
+        return;
+    };
+    let Ok(x11_surface) = surface.downcast::<gdk4_x11::X11Surface>() else {
+        return;
+    };
+    let xid = x11_surface.xid() as u32;
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return;
+    };
+    let root = screen.root;
+    let atom = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.atom)
+    };
+    if let (Some(state), Some(above)) = (atom(b"_NET_WM_STATE"), atom(b"_NET_WM_STATE_ABOVE")) {
+        let event = ClientMessageEvent::new(32, xid, state, [1, above, 0, 1, 0]);
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        );
+        let _ = conn.flush();
+    }
+}
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Apps,
+    Ai,
+}
+
+#[derive(Clone)]
+struct AppEntry {
+    app: gio::AppInfo,
+    name: String,
+    subtitle: String,
+}
+
+fn load_apps() -> Vec<AppEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut apps: Vec<AppEntry> = gio::AppInfo::all()
+        .into_iter()
+        .filter(|app| app.should_show())
+        .filter_map(|app| {
+            let name = app.name().to_string();
+            if name.is_empty() || !seen.insert(name.to_lowercase()) {
+                return None;
+            }
+            let subtitle = app
+                .description()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            Some(AppEntry {
+                app,
+                name,
+                subtitle,
+            })
+        })
+        .collect();
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+/// fzf-style fuzzy subsequence score: characters of `needle` must appear in
+/// order in `haystack`, with bonuses for consecutive runs and word starts.
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = haystack.chars().collect();
+    let mut score = 0i32;
+    let mut pos = 0usize;
+    let mut prev: Option<usize> = None;
+    for nc in needle.chars() {
+        if nc.is_whitespace() {
+            continue;
+        }
+        let mut found = None;
+        let mut i = pos;
+        while i < hay.len() {
+            if hay[i] == nc {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let idx = found?;
+        score += 10;
+        if let Some(p) = prev {
+            if idx == p + 1 {
+                score += 14;
+            }
+        }
+        if idx == 0 || matches!(hay[idx - 1], ' ' | '-' | '_' | '(' | '.' | '/') {
+            score += 12;
+        }
+        prev = Some(idx);
+        pos = idx + 1;
+    }
+    Some(score)
+}
+
+fn filter_apps(apps: &[AppEntry], query: &str) -> Vec<AppEntry> {
+    let q = query.to_lowercase();
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    if tokens.is_empty() {
+        let mut all = apps.to_vec();
+        all.truncate(30);
+        return all;
+    }
+    let mut scored: Vec<(i32, usize, AppEntry)> = Vec::new();
+    for entry in apps {
+        let lname = entry.name.to_lowercase();
+        let hay = format!("{lname} {}", entry.subtitle.to_lowercase());
+        let mut total = 0i32;
+        let mut ok = true;
+        for token in &tokens {
+            match fuzzy_score(&hay, token) {
+                Some(score) => total += score,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if lname.starts_with(&q) {
+            total += 200;
+        } else if lname.contains(&q) {
+            total += 100;
+        }
+        scored.push((total, entry.name.len(), entry.clone()));
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+    });
+    scored.into_iter().take(30).map(|(_, _, e)| e).collect()
+}
+
+fn launch_app(app: &gio::AppInfo, window: &ApplicationWindow) {
+    let files: &[gio::File] = &[];
+    match app.launch(files, None::<&gio::AppLaunchContext>) {
+        Ok(()) => {
+            log_event("action", None, &format!("Opened app: {}", app.name()), None, None);
+            window.close();
+        }
+        Err(err) => eprintln!("Failed to launch {}: {err}", app.name()),
+    }
+}
+
+/// Launch the companion history/actions window as a separate process.
+fn open_companion() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--companion").spawn();
+    }
+}
+
+#[allow(deprecated)]
+/// Conversation ids ordered by most recent activity (newest first): every
+/// `question` / `answer` event moves its conversation to the front.
+fn conversation_ids_newest_first(events: &[LogEvent]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for ev in events {
+        if ev.kind != "question" && ev.kind != "answer" {
+            continue;
+        }
+        let Some(id) = ev.conversation.as_ref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if let Some(pos) = ids.iter().position(|existing| existing == id) {
+            ids.remove(pos);
+        }
+        ids.push(id.clone());
+    }
+    ids.reverse();
+    ids
+}
+
+/// Resolve an Up/Down step through past conversations. `ids` is newest-first
+/// and `current` is the displayed conversation (`None` = fresh blank
+/// conversation). `older` is true for Up. Returns `None` when there is nowhere
+/// to go, or `Some(None)` to move down to a fresh blank conversation.
+fn history_step(ids: &[String], current: Option<&str>, older: bool) -> Option<Option<String>> {
+    let current_index = current.and_then(|id| ids.iter().position(|existing| existing == id));
+    match (current_index, older) {
+        (Some(index), true) => ids.get(index + 1).cloned().map(Some),
+        (Some(0), false) => Some(None),
+        (Some(index), false) => Some(Some(ids[index - 1].clone())),
+        (None, true) => ids.first().cloned().map(Some),
+        (None, false) => None,
+    }
+}
+
+/// Render a stored conversation into the transcript box and rebuild the model
+/// history for follow-up questions (last 8 messages).
+fn render_conversation_history(
+    messages_box: &GtkBox,
+    window: &ApplicationWindow,
+    events: &[LogEvent],
+    conv_id: &str,
+) -> Vec<Message> {
+    while let Some(child) = messages_box.first_child() {
+        messages_box.remove(&child);
+    }
+    let mut history: Vec<Message> = Vec::new();
+    let mut pending_question: Option<String> = None;
+    for ev in events
+        .iter()
+        .filter(|ev| ev.conversation.as_deref() == Some(conv_id))
+    {
+        match ev.kind.as_str() {
+            "question" => {
+                pending_question = Some(ev.text.clone());
+                let label = Label::builder()
+                    .label(&ev.text)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .xalign(0.0)
+                    .halign(Align::Start)
+                    .max_width_chars(78)
+                    .build();
+                label.add_css_class("user");
+                messages_box.append(&label);
+            }
+            "answer" => {
+                let answer_box = GtkBox::new(Orientation::Vertical, 4);
+                render_markdown_into(&answer_box, &ev.text, window);
+                messages_box.append(&answer_box);
+                if let Some(note) = &ev.note {
+                    let label = Label::builder()
+                        .label(format!("↳ {note}"))
+                        .xalign(0.0)
+                        .wrap(true)
+                        .selectable(true)
+                        .build();
+                    label.add_css_class("note");
+                    messages_box.append(&label);
+                }
+                if let Some(question) = pending_question.take() {
+                    history.push(Message::new("user", &question));
+                    history.push(Message::new("assistant", &ev.text));
+                }
+            }
+            _ => {}
+        }
+    }
+    if history.len() > 8 {
+        let excess = history.len() - 8;
+        history.drain(0..excess);
+    }
+    history
+}
+
+fn scroll_to_widget(adj: &gtk::Adjustment, list: &GtkBox, row: &GtkBox) {
+    let adj = adj.clone();
+    let list = list.clone();
+    let row = row.clone();
+    glib::timeout_add_local_once(Duration::from_millis(20), move || {
+        if let Some((_, y)) = row.translate_coordinates(&list, 0.0, 0.0) {
+            let height = row.height() as f64;
+            let current = adj.value();
+            let page = adj.page_size();
+            if y < current {
+                adj.set_value(y);
+            } else if y + height > current + page {
+                adj.set_value((y + height - page).max(0.0));
+            }
+        }
+    });
+}
+
+fn build_ui(app: &Application) -> ApplicationWindow {
+    let provider = CssProvider::new();
+    provider.load_from_bytes(&glib::Bytes::from_static(CSS.as_bytes()));
+    if let Some(display) = gtk::gdk::Display::default() {
+        // USER priority so our transparent-window rule wins over the desktop theme.
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER,
+        );
+    }
+
+    // Transparent surface covering the whole work area; the panel is laid out
+    // inside it with a fixed top offset so it lines up on every monitor size.
+    let monitor = gtk::gdk::Display::default().and_then(|display| {
+        display
+            .monitors()
+            .item(0)
+            .and_then(|obj| obj.downcast::<gtk::gdk::Monitor>().ok())
+    });
+    let (win_w, win_h) = monitor
+        .as_ref()
+        .map(|m| {
+            let geometry = m.geometry();
+            (geometry.width(), geometry.height())
+        })
+        .unwrap_or((1366, 768));
+    let panel_top_margin = ((win_h as f64) * PANEL_TOP_FRACTION) as i32;
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("LFM3 Ask")
+        .decorated(false)
+        .resizable(true)
+        .default_width(win_w)
+        .default_height(win_h)
+        .build();
+    window.add_css_class("lfm-root");
+    let startup_settings = load_settings();
+    let pinned = Rc::new(Cell::new(startup_settings.keep_foreground));
+    let allow_all = Arc::new(AtomicBool::new(startup_settings.allow_all_commands));
+
+    let overlay = Overlay::new();
+
+    let backdrop = GtkBox::new(Orientation::Vertical, 0);
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    backdrop.add_css_class("backdrop");
+    overlay.set_child(Some(&backdrop));
+
+    let click = GestureClick::new();
+    {
+        let window = window.clone();
+        let pinned = pinned.clone();
+        click.connect_pressed(move |_, _, _, _| {
+            if !pinned.get() {
+                window.close();
+            }
+        });
+    }
+    backdrop.add_controller(click);
+
+    // Panel: input bar fixed near the top (~35% of screen height), with the
+    // app list / AI transcript below it. 100% opaque bar and cards.
+    let panel = GtkBox::new(Orientation::Vertical, 8);
+    panel.set_halign(Align::Center);
+    panel.set_valign(Align::Start);
+    panel.set_margin_top(panel_top_margin);
+    panel.set_size_request(PANEL_WIDTH, -1);
+
+    // Applications card (launcher mode)
+    let apps_list = GtkBox::new(Orientation::Vertical, 2);
+    apps_list.add_css_class("messages");
+    let apps_scrolled = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(CONTENT_MAX_HEIGHT)
+        .min_content_height(60)
+        .child(&apps_list)
+        .build();
+    let apps_adj = apps_scrolled.vadjustment();
+    let apps_card = GtkBox::new(Orientation::Vertical, 0);
+    apps_card.add_css_class("card");
+    apps_card.set_visible(false);
+    apps_card.append(&apps_scrolled);
+
+    // AI results card (hidden until the first question)
+    let results_card = GtkBox::new(Orientation::Vertical, 0);
+    results_card.add_css_class("card");
+    results_card.set_visible(false);
+
+    let messages_box = GtkBox::new(Orientation::Vertical, 8);
+    messages_box.add_css_class("messages");
+    let scrolled = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .max_content_height(CONTENT_MAX_HEIGHT)
+        .min_content_height(60)
+        .child(&messages_box)
+        .build();
+    results_card.append(&scrolled);
+
+    // Input bar: search icon, mode pill (Apps / AI), entry, speed readout.
+    let bar = GtkBox::new(Orientation::Horizontal, 8);
+    bar.add_css_class("bar");
+    let icon = Image::from_icon_name("system-search-symbolic");
+    icon.add_css_class("icon");
+    bar.append(&icon);
+    let mode_button = Button::builder().label("Apps").build();
+    mode_button.add_css_class("modebtn");
+    mode_button.set_valign(Align::Center);
+    bar.append(&mode_button);
+    let entry = Entry::builder()
+        .placeholder_text("Search applications…  (Tab for AI)")
+        .hexpand(true)
+        .build();
+    // Inline status overlay for live "LFM is ..." progress inside the input area.
+    let entry_overlay = Overlay::new();
+    entry_overlay.set_hexpand(true);
+    entry_overlay.set_valign(Align::Center);
+    entry_overlay.set_child(Some(&entry));
+    let thinking_label = Label::builder()
+        .label("")
+        .xalign(0.0)
+        .halign(Align::Start)
+        .valign(Align::Center)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::End)
+        .build();
+    thinking_label.add_css_class("thinking");
+    thinking_label.set_margin_start(4);
+    thinking_label.set_visible(false);
+    entry_overlay.add_overlay(&thinking_label);
+    bar.append(&entry_overlay);
+    let pin_label = Label::builder().label("pinned").valign(Align::Center).build();
+    pin_label.add_css_class("pin");
+    pin_label.set_visible(pinned.get());
+    bar.append(&pin_label);
+    let allow_label = Label::builder().label("allow all").valign(Align::Center).build();
+    allow_label.add_css_class("allow");
+    allow_label.set_visible(allow_all.load(Ordering::SeqCst));
+    bar.append(&allow_label);
+    let speed_label = Label::builder().label("").valign(Align::Center).build();
+    speed_label.add_css_class("speed");
+    bar.append(&speed_label);
+
+    // Bar first (fixed at top), content cards below it.
+    panel.append(&bar);
+    panel.append(&apps_card);
+    panel.append(&results_card);
+
+    overlay.add_overlay(&panel);
+    window.set_child(Some(&overlay));
+
+    // While pinned, restrict the X11 input region to the visible panel so
+    // clicks outside pass through to other apps; otherwise take clicks anywhere
+    // (outside clicks dismiss the overlay).
+    let update_input_region: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let panel = panel.clone();
+        let pinned = pinned.clone();
+        Rc::new(move || {
+            if let Some(surface) = window.surface() {
+                if pinned.get() {
+                    if let Some(rect) = panel.compute_bounds(&window) {
+                        let region = gtk::cairo::Region::create_rectangle(
+                            &gtk::cairo::RectangleInt::new(
+                                rect.x() as i32,
+                                rect.y() as i32,
+                                (rect.width() as i32).max(1),
+                                (rect.height() as i32).max(1),
+                            ),
+                        );
+                        surface.set_input_region(Some(&region));
+                    }
+                } else {
+                    surface.set_input_region(None);
+                }
+            }
+        })
+    };
+    let schedule_region_update: Rc<dyn Fn()> = {
+        let update = update_input_region.clone();
+        Rc::new(move || {
+            let update = update.clone();
+            glib::timeout_add_local_once(Duration::from_millis(80), move || update());
+        })
+    };
+
+    // Toggle the persisted "allow all commands" setting and the bar badge.
+    let toggle_allow_all: Rc<dyn Fn()> = {
+        let allow_all = allow_all.clone();
+        let allow_label = allow_label.clone();
+        Rc::new(move || {
+            let next = !allow_all.load(Ordering::SeqCst);
+            allow_all.store(next, Ordering::SeqCst);
+            let mut settings = load_settings();
+            settings.allow_all_commands = next;
+            save_settings(&settings);
+            allow_label.set_visible(next);
+        })
+    };
+
+    let key_controller = EventControllerKey::new();
+    {
+        let window = window.clone();
+        let pinned = pinned.clone();
+        let pin_label = pin_label.clone();
+        let toggle_allow_all = toggle_allow_all.clone();
+        let update_input_region = update_input_region.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        key_controller.connect_key_pressed(move |_, keyval, _, modifiers| {
+            let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            if keyval == gtk::gdk::Key::Escape && window.is_active() {
+                window.close();
+                glib::Propagation::Stop
+            } else if ctrl && keyval == gtk::gdk::Key::p {
+                // Toggle "keep foreground" (pin) and persist the setting.
+                let next = !pinned.get();
+                pinned.set(next);
+                let mut settings = load_settings();
+                settings.keep_foreground = next;
+                save_settings(&settings);
+                pin_label.set_visible(next);
+                update_input_region();
+                schedule_region_update();
+                glib::Propagation::Stop
+            } else if ctrl
+                && shift
+                && (keyval == gtk::gdk::Key::a || keyval == gtk::gdk::Key::A)
+            {
+                toggle_allow_all();
+                glib::Propagation::Stop
+            } else if ctrl && keyval == gtk::gdk::Key::m {
+                open_companion();
+                window.close();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    window.add_controller(key_controller);
+
+    // Dismiss the overlay when it loses keyboard focus (e.g. user clicks the
+    // desktop or another app). Ignore focus loss caused by our own dialogs or
+    // when the user pinned the overlay.
+    let focus_controller = EventControllerFocus::new();
+    {
+        let window = window.clone();
+        let pinned = pinned.clone();
+        focus_controller.connect_leave(move |_| {
+            if DIALOG_COUNT.load(Ordering::SeqCst) != 0 || pinned.get() {
+                return;
+            }
+            // Widget focus can move (e.g. entry disabled while asking). Only
+            // close if the whole window is no longer the active window.
+            let window = window.clone();
+            let pinned = pinned.clone();
+            glib::timeout_add_local_once(Duration::from_millis(70), move || {
+                if DIALOG_COUNT.load(Ordering::SeqCst) == 0
+                    && !pinned.get()
+                    && window.is_visible()
+                    && !window.is_active()
+                {
+                    window.close();
+                }
+            });
+        });
+    }
+    window.add_controller(focus_controller);
+
+    let adj = scrolled.vadjustment();
+    let state = Rc::new(RefCell::new(ChatState::default()));
+
+    // The overlay always opens on a fresh conversation in AI mode (a bare
+    // input area). Past conversations are recalled with Up / Down instead.
+    let conversation_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let (tx, rx) = async_channel::unbounded::<Event>();
+    let (confirm_tx, confirm_rx) = async_channel::unbounded::<UiConfirm>();
+    {
+        let window = window.clone();
+        let _ = glib::spawn_future_local(async move {
+            while let Ok(item) = confirm_rx.recv().await {
+                show_confirm_dialog(&window, item.request, item.reply);
+            }
+        });
+    }
+    let mode = Rc::new(RefCell::new(Mode::Apps));
+    let apps = Rc::new(load_apps());
+    let visible_apps: Rc<RefCell<Vec<AppEntry>>> = Rc::new(RefCell::new(Vec::new()));
+    let selected: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    let app_rows: Rc<RefCell<Vec<GtkBox>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // Receive worker results on the GTK main thread.
+    {
+        let app = app.clone();
+        let messages_box = messages_box.clone();
+        let adj = adj.clone();
+        let results_card = results_card.clone();
+        let entry = entry.clone();
+        let state = state.clone();
+        let thinking_label = thinking_label.clone();
+        let window = window.clone();
+        let mode = mode.clone();
+        let speed_label = speed_label.clone();
+        let conversation_id = conversation_id.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        let _ = glib::spawn_future_local(async move {
+            while let Ok(event) = rx.recv().await {
+                let (question, result) = match event {
+                    Event::Progress(text) => {
+                        let conv = conversation_id.borrow().clone();
+                        log_event("action", conv.as_deref(), &text, None, None);
+                        thinking_label.set_label(&format!("{text}…"));
+                        thinking_label.set_visible(true);
+                        entry.set_visible(false);
+                        continue;
+                    }
+                    Event::Done { question, result } => (question, result),
+                };
+                thinking_label.set_visible(false);
+                state.borrow_mut().busy = false;
+                entry.set_visible(true);
+                entry.set_sensitive(true);
+                entry.grab_focus();
+                if matches!(&result, Ok(res) if res.close_overlay) {
+                    // A tool opened an app: get the overlay out of the way.
+                    window.close();
+                }
+                match result {
+                    Ok(result) => {
+                        let conv = conversation_id.borrow().clone();
+                        log_event(
+                            "answer",
+                            conv.as_deref(),
+                            &result.answer,
+                            result.tools_note.as_deref(),
+                            result.tokens_per_second,
+                        );
+                        if let Some(tps) = result.tokens_per_second {
+                            speed_label.set_label(&format!("{tps:.0} tok/s"));
+                        } else {
+                            speed_label.set_label("");
+                        }
+                        let answer_box = GtkBox::new(Orientation::Vertical, 4);
+                        render_markdown_into(&answer_box, &result.answer, &window);
+                        messages_box.append(&answer_box);
+                        let search_reports = result.search_reports.clone();
+                        if let Some(note) = result.tools_note {
+                            let label = Label::builder()
+                                .label(format!("↳ {note}"))
+                                .xalign(0.0)
+                                .wrap(true)
+                                .selectable(true)
+                                .build();
+                            label.add_css_class("note");
+                            messages_box.append(&label);
+                        }
+                        if let Some(note) = result.tldr_note {
+                            let label = Label::builder()
+                                .label(format!("↳ {note}"))
+                                .xalign(0.0)
+                                .wrap(true)
+                                .selectable(true)
+                                .build();
+                            label.add_css_class("note");
+                            messages_box.append(&label);
+                        }
+                        {
+                            let mut st = state.borrow_mut();
+                            st.history.push(Message::new("user", &question));
+                            st.history.push(Message::new("assistant", &result.answer));
+                            if st.history.len() > 8 {
+                                let excess = st.history.len() - 8;
+                                st.history.drain(0..excess);
+                            }
+                        }
+                        // Exa web_search produced local HTML results: show them in a WebKit viewer
+                        // (the overlay hides itself while viewers are open and returns on close).
+                        for report in &search_reports {
+                            show_search_report(&app, &window, report);
+                        }
+                    }
+                    Err(err) => {
+                        speed_label.set_label("");
+                        let label = Label::builder()
+                            .label(format!("⚠ {err}"))
+                            .xalign(0.0)
+                            .wrap(true)
+                            .selectable(true)
+                            .build();
+                        label.add_css_class("error");
+                        messages_box.append(&label);
+                    }
+                }
+                results_card.set_visible(*mode.borrow() == Mode::Ai);
+                schedule_region_update();
+                let adj = adj.clone();
+                glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                    adj.set_value(adj.upper());
+                });
+            }
+        });
+    }
+
+    // Submit handler for AI mode.
+    let submit: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let messages_box = messages_box.clone();
+        let adj = adj.clone();
+        let results_card = results_card.clone();
+        let state = state.clone();
+        let tx = tx.clone();
+        let confirm_tx = confirm_tx.clone();
+        let speed_label = speed_label.clone();
+        let thinking_label = thinking_label.clone();
+        let conversation_id = conversation_id.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        let allow_all = allow_all.clone();
+        Rc::new(move || {
+            if state.borrow().busy {
+                return;
+            }
+            let question = entry.text().trim().to_string();
+            if question.is_empty() {
+                return;
+            }
+            let conv = {
+                let mut guard = conversation_id.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(timestamp_now());
+                }
+                guard.clone().unwrap_or_default()
+            };
+            log_event("question", Some(&conv), &question, None, None);
+            state.borrow_mut().busy = true;
+            speed_label.set_label("");
+            entry.set_text("");
+            entry.set_sensitive(false);
+            entry.set_visible(false);
+            thinking_label.set_label("LFM is thinking…");
+            thinking_label.set_visible(true);
+            results_card.set_visible(true);
+
+            let user_label = Label::builder()
+                .label(&question)
+                .wrap(true)
+                .wrap_mode(pango::WrapMode::WordChar)
+                .selectable(true)
+                .xalign(0.0)
+                .halign(Align::Start)
+                .max_width_chars(78)
+                .build();
+            user_label.add_css_class("user");
+            messages_box.append(&user_label);
+
+            let adj = adj.clone();
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                adj.set_value(adj.upper());
+            });
+
+            schedule_region_update();
+            let history = state.borrow().history.clone();
+            let tx = tx.clone();
+            let confirm: backend::ConfirmFn = {
+                let confirm_tx = confirm_tx.clone();
+                let conv = conv.clone();
+                Arc::new(move |request: backend::ToolConfirm| {
+                    let title = request.title.trim_end_matches('?').to_string();
+                    let detail: String = request
+                        .detail
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let short_detail: String = detail.chars().take(160).collect();
+                    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                    if confirm_tx
+                        .send_blocking(UiConfirm {
+                            request,
+                            reply: reply_tx,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let allowed = reply_rx.recv().unwrap_or(false);
+                    log_event(
+                        "action",
+                        Some(&conv),
+                        &format!(
+                            "{}: {} — {}",
+                            if allowed { "Approved" } else { "Denied" },
+                            title,
+                            short_detail
+                        ),
+                        None,
+                        None,
+                    );
+                    allowed
+                })
+            };
+            let progress: backend::ProgressFn = {
+                let tx_progress = tx.clone();
+                Arc::new(move |text: String| {
+                    let _ = tx_progress.send_blocking(Event::Progress(text));
+                })
+            };
+            let allow_all = allow_all.load(Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let result = backend::ask_with_options(
+                    &history,
+                    &question,
+                    Some(confirm),
+                    Some(progress),
+                    allow_all,
+                );
+                let _ = tx.send_blocking(Event::Done { question, result });
+            });
+        })
+    };
+
+    // Up/Down in AI mode browse past conversations: Up = older, Down = newer.
+    // Down past the most recent past conversation returns to a fresh blank
+    // conversation (the default state). A loaded conversation becomes the
+    // active context, so follow-up questions continue it.
+    let navigate_conversation: Rc<dyn Fn(i32)> = {
+        let messages_box = messages_box.clone();
+        let adj = adj.clone();
+        let results_card = results_card.clone();
+        let state = state.clone();
+        let conversation_id = conversation_id.clone();
+        let speed_label = speed_label.clone();
+        let mode = mode.clone();
+        let window = window.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        Rc::new(move |delta: i32| {
+            if *mode.borrow() != Mode::Ai || state.borrow().busy {
+                return;
+            }
+            let events = load_events();
+            let ids = conversation_ids_newest_first(&events);
+            let current = conversation_id.borrow().clone();
+            let Some(target) = history_step(&ids, current.as_deref(), delta < 0) else {
+                return;
+            };
+            if target == current {
+                return;
+            }
+            speed_label.set_label("");
+            match target {
+                Some(id) => {
+                    let history =
+                        render_conversation_history(&messages_box, &window, &events, &id);
+                    state.borrow_mut().history = history;
+                    *conversation_id.borrow_mut() = Some(id);
+                    results_card.set_visible(messages_box.first_child().is_some());
+                    let adj = adj.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                        adj.set_value(adj.upper());
+                    });
+                }
+                None => {
+                    while let Some(child) = messages_box.first_child() {
+                        messages_box.remove(&child);
+                    }
+                    state.borrow_mut().history.clear();
+                    *conversation_id.borrow_mut() = None;
+                    adj.set_value(0.0);
+                    results_card.set_visible(false);
+                }
+            }
+            schedule_region_update();
+        })
+    };
+
+    // --- App launcher state helpers -------------------------------------
+    let apply_selection: Rc<dyn Fn()> = {
+        let app_rows = app_rows.clone();
+        let selected = selected.clone();
+        let apps_adj = apps_adj.clone();
+        let apps_list = apps_list.clone();
+        Rc::new(move || {
+            let rows = app_rows.borrow();
+            let index = selected.get();
+            for (i, row) in rows.iter().enumerate() {
+                if i == index {
+                    row.add_css_class("selected");
+                } else {
+                    row.remove_css_class("selected");
+                }
+            }
+            if let Some(row) = rows.get(index) {
+                scroll_to_widget(&apps_adj, &apps_list, row);
+            }
+        })
+    };
+
+    let refresh_apps: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let apps = apps.clone();
+        let visible_apps = visible_apps.clone();
+        let selected = selected.clone();
+        let app_rows = app_rows.clone();
+        let apps_list = apps_list.clone();
+        let apps_adj = apps_adj.clone();
+        let window = window.clone();
+        let apply_selection = apply_selection.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        Rc::new(move || {
+            while let Some(child) = apps_list.first_child() {
+                apps_list.remove(&child);
+            }
+            app_rows.borrow_mut().clear();
+            let filtered = filter_apps(&apps, &entry.text());
+            if filtered.is_empty() {
+                let empty = Label::builder()
+                    .label("No matching applications")
+                    .xalign(0.0)
+                    .build();
+                empty.add_css_class("empty");
+                apps_list.append(&empty);
+                visible_apps.borrow_mut().clear();
+                selected.set(0);
+                apps_adj.set_value(0.0);
+                schedule_region_update();
+                return;
+            }
+            let mut rows = Vec::new();
+            for app_entry in &filtered {
+                let row = GtkBox::new(Orientation::Horizontal, 10);
+                row.add_css_class("app-row");
+                let image = match app_entry.app.icon() {
+                    Some(icon) => Image::from_gicon(&icon),
+                    None => Image::from_icon_name("application-x-executable"),
+                };
+                image.set_pixel_size(28);
+                row.append(&image);
+                let text_box = GtkBox::new(Orientation::Vertical, 1);
+                text_box.set_hexpand(true);
+                let name_label = Label::builder()
+                    .label(&app_entry.name)
+                    .xalign(0.0)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .build();
+                name_label.add_css_class("app-name");
+                text_box.append(&name_label);
+                if !app_entry.subtitle.is_empty() {
+                    let sub_label = Label::builder()
+                        .label(&app_entry.subtitle)
+                        .xalign(0.0)
+                        .ellipsize(pango::EllipsizeMode::End)
+                        .build();
+                    sub_label.add_css_class("app-sub");
+                    text_box.append(&sub_label);
+                }
+                row.append(&text_box);
+                let click = GestureClick::new();
+                let app = app_entry.app.clone();
+                let window = window.clone();
+                click.connect_pressed(move |_, _, _, _| {
+                    launch_app(&app, &window);
+                });
+                row.add_controller(click);
+                apps_list.append(&row);
+                rows.push(row);
+            }
+            *visible_apps.borrow_mut() = filtered;
+            *app_rows.borrow_mut() = rows;
+            selected.set(0);
+            apply_selection();
+            apps_adj.set_value(0.0);
+            schedule_region_update();
+        })
+    };
+
+    let refresh_mode: Rc<dyn Fn()> = {
+        let mode = mode.clone();
+        let mode_button = mode_button.clone();
+        let entry = entry.clone();
+        let apps_card = apps_card.clone();
+        let results_card = results_card.clone();
+        let messages_box = messages_box.clone();
+        let refresh_apps = refresh_apps.clone();
+        let adj = adj.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        Rc::new(move || {
+            match *mode.borrow() {
+                Mode::Apps => {
+                    mode_button.set_label("Apps");
+                    entry.set_placeholder_text(Some("Search apps…"));
+                    apps_card.set_visible(true);
+                    results_card.set_visible(false);
+                    refresh_apps();
+                }
+                Mode::Ai => {
+                    mode_button.set_label("AI");
+                    entry.set_placeholder_text(Some("Ask AI…"));
+                    apps_card.set_visible(false);
+                    results_card.set_visible(messages_box.first_child().is_some());
+                    let adj = adj.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                        adj.set_value(adj.upper());
+                    });
+                }
+            }
+            schedule_region_update();
+        })
+    };
+
+    let toggle_mode: Rc<dyn Fn()> = {
+        let mode = mode.clone();
+        let refresh_mode = refresh_mode.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        Rc::new(move || {
+            let next = match *mode.borrow() {
+                Mode::Apps => Mode::Ai,
+                Mode::Ai => Mode::Apps,
+            };
+            *mode.borrow_mut() = next;
+            // Keep whatever the user typed; switching modes never erases text.
+            refresh_mode();
+            schedule_region_update();
+        })
+    };
+
+    let move_selection: Rc<dyn Fn(i32)> = {
+        let visible_apps = visible_apps.clone();
+        let selected = selected.clone();
+        let apply_selection = apply_selection.clone();
+        Rc::new(move |delta: i32| {
+            let len = visible_apps.borrow().len();
+            if len == 0 {
+                return;
+            }
+            let current = selected.get() as i32;
+            let next = (current + delta).rem_euclid(len as i32) as usize;
+            selected.set(next);
+            apply_selection();
+        })
+    };
+
+    // Typing filters the app list in Apps mode.
+    {
+        let refresh_apps = refresh_apps.clone();
+        let mode = mode.clone();
+        entry.connect_changed(move |_| {
+            if *mode.borrow() == Mode::Apps {
+                refresh_apps();
+            }
+        });
+    }
+
+    // Clicking the mode pill toggles Apps <-> AI.
+    {
+        let toggle_mode = toggle_mode.clone();
+        let entry = entry.clone();
+        mode_button.connect_clicked(move |_| {
+            toggle_mode();
+            entry.grab_focus();
+        });
+    }
+
+    // Keys in the entry: Tab toggles mode; in Apps mode Up/Down/Return
+    // navigate/launch apps; in AI mode Up/Down browse older/newer conversations.
+    let entry_keys = EventControllerKey::new();
+    entry_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let toggle_mode = toggle_mode.clone();
+        let move_selection = move_selection.clone();
+        let navigate_conversation = navigate_conversation.clone();
+        let toggle_allow_all = toggle_allow_all.clone();
+        let mode = mode.clone();
+        let visible_apps = visible_apps.clone();
+        let selected = selected.clone();
+        let entry = entry.clone();
+        let window = window.clone();
+        entry_keys.connect_key_pressed(move |_, keyval, _, modifiers| {
+            let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            // Handle allow-all here in the capture phase: with Ctrl+Shift held
+            // the entry would otherwise swallow the key before the window
+            // controller sees it.
+            if ctrl
+                && shift
+                && (keyval == gtk::gdk::Key::a || keyval == gtk::gdk::Key::A)
+            {
+                toggle_allow_all();
+                return glib::Propagation::Stop;
+            }
+            if matches!(keyval, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+                && entry.text().trim().eq_ignore_ascii_case("/settings")
+            {
+                entry.set_text("");
+                show_settings_dialog(&window);
+                return glib::Propagation::Stop;
+            }
+            match keyval {
+                gtk::gdk::Key::Tab | gtk::gdk::Key::ISO_Left_Tab => {
+                    toggle_mode();
+                    glib::Propagation::Stop
+                }
+            gtk::gdk::Key::Down if *mode.borrow() == Mode::Ai => {
+                navigate_conversation(1);
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Up if *mode.borrow() == Mode::Ai => {
+                navigate_conversation(-1);
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Down if *mode.borrow() == Mode::Apps => {
+                move_selection(1);
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Up if *mode.borrow() == Mode::Apps => {
+                move_selection(-1);
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter
+                if *mode.borrow() == Mode::Apps =>
+            {
+                if let Some(app_entry) = visible_apps.borrow().get(selected.get()) {
+                    launch_app(&app_entry.app, &window);
+                }
+                glib::Propagation::Stop
+            }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+    entry.add_controller(entry_keys);
+
+    // Enter in AI mode submits the question; `/settings` opens the settings dialog.
+    {
+        let submit = submit.clone();
+        let mode = mode.clone();
+        let window = window.clone();
+        entry.connect_activate(move |entry| {
+            if entry.text().trim().eq_ignore_ascii_case("/settings") {
+                entry.set_text("");
+                show_settings_dialog(&window);
+            } else if *mode.borrow() == Mode::Ai {
+                submit();
+            }
+        });
+    }
+
+    refresh_mode();
+
+    window.present();
+    position_overlay(&window);
+    {
+        let window = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            position_overlay(&window);
+        });
+    }
+    {
+        let window = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            position_overlay(&window);
+        });
+    }
+    glib::timeout_add_local_once(Duration::from_millis(80), move || {
+        entry.grab_focus();
+    });
+    glib::timeout_add_local_once(Duration::from_millis(300), move || {
+        schedule_region_update();
+    });
+    window
+}
+
+/// Resize/move the X11/XWayland window to cover the desktop work area. On
+/// native Wayland this is a no-op; the app forces the X11 GDK backend when
+/// DISPLAY is available so it can be placed.
+fn position_overlay(window: &ApplicationWindow) {
+    let debug = std::env::var_os("LFM3_DEBUG_POS").is_some();
+    let Some(surface) = window.surface() else {
+        if debug {
+            eprintln!("position: no surface yet");
+        }
+        return;
+    };
+    let Ok(x11_surface) = surface.downcast::<gdk4_x11::X11Surface>() else {
+        if debug {
+            eprintln!("position: surface is not an X11 surface");
+        }
+        return;
+    };
+    let xid = x11_surface.xid();
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        if debug {
+            eprintln!("position: x11rb connect failed");
+        }
+        return;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return;
+    };
+    let root = screen.root;
+    let (mut area_x, mut area_y, mut area_w, mut area_h) = (
+        0i32,
+        0i32,
+        screen.width_in_pixels as i32,
+        screen.height_in_pixels as i32,
+    );
+    if let Ok(cookie) = conn.intern_atom(false, b"_NET_WORKAREA") {
+        if let Ok(reply) = cookie.reply() {
+            if let Ok(prop) = conn
+                .get_property(false, root, reply.atom, AtomEnum::CARDINAL, 0, 4)
+                .map(|c| c.reply())
+            {
+                if let Ok(prop) = prop {
+                    let values: Vec<u32> = prop.value32().map(|it| it.collect()).unwrap_or_default();
+                    if values.len() >= 4 {
+                        area_x = values[0] as i32;
+                        area_y = values[1] as i32;
+                        area_w = values[2] as i32;
+                        area_h = values[3] as i32;
+                    }
+                }
+            }
+        }
+    }
+    // Cover the whole work area with a transparent surface; the panel inside
+    // is placed at a fixed fraction from the top.
+    let x = area_x;
+    let y = area_y;
+    let width = area_w;
+    let height = area_h;
+    if debug {
+        eprintln!(
+            "position: xid={xid:#x} workarea=({area_x},{area_y},{area_w}x{area_h}) -> ({x},{y},{width}x{height})"
+        );
+    }
+
+    // Keep this launcher-style window out of the dock/taskbar/pager/Alt-Tab:
+    // window type UTILITY + EWMH states SKIP_TASKBAR, SKIP_PAGER and ABOVE.
+    let atom = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|reply| reply.atom)
+    };
+    if let (Some(window_type), Some(utility)) = (
+        atom(b"_NET_WM_WINDOW_TYPE"),
+        atom(b"_NET_WM_WINDOW_TYPE_UTILITY"),
+    ) {
+        let _ = conn.change_property(
+            PropMode::REPLACE,
+            xid as u32,
+            window_type,
+            AtomEnum::ATOM,
+            32,
+            1,
+            &utility.to_ne_bytes(),
+        );
+    }
+    if let (Some(state_atom), Some(skip_taskbar), Some(skip_pager), Some(above)) = (
+        atom(b"_NET_WM_STATE"),
+        atom(b"_NET_WM_STATE_SKIP_TASKBAR"),
+        atom(b"_NET_WM_STATE_SKIP_PAGER"),
+        atom(b"_NET_WM_STATE_ABOVE"),
+    ) {
+        for (first, second) in [(skip_taskbar, skip_pager), (above, 0u32)] {
+            let event = ClientMessageEvent::new(
+                32,
+                xid as u32,
+                state_atom,
+                [1, first, second, 1, 0],
+            );
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            );
+        }
+    }
+
+    let _ = conn.configure_window(
+        xid as u32,
+        &ConfigureWindowAux::new()
+            .x(x)
+            .y(y)
+            .width(width as u32)
+            .height(height as u32),
+    );
+    // Also ask the window manager via EWMH _NET_MOVERESIZE_WINDOW (some WMs
+    // ignore raw configure requests for mapped windows).
+    if let Ok(cookie) = conn.intern_atom(false, b"_NET_MOVERESIZE_WINDOW") {
+        if let Ok(reply) = cookie.reply() {
+            let flags = 10u32 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+            let event = ClientMessageEvent::new(
+                32,
+                xid as u32,
+                reply.atom,
+                [flags, x as u32, y as u32, width as u32, height as u32],
+            );
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            );
+        }
+    }
+    let _ = conn.flush();
+    let _ = debug;
+}
+
+// ---------------------------------------------------------------------------
+// Companion app: full conversation history + action log
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq)]
+enum CompanionView {
+    Actions,
+    Conversation(String),
+}
+
+fn companion_conversations(events: &[LogEvent]) -> Vec<(String, String, String)> {
+    let mut convs: Vec<(String, String, String)> = Vec::new();
+    for ev in events {
+        if ev.kind == "question" {
+            if let Some(id) = &ev.conversation {
+                if id.is_empty() {
+                    continue;
+                }
+                if !convs.iter().any(|item| &item.0 == id) {
+                    convs.push((id.clone(), ev.time.clone(), ev.text.clone()));
+                }
+            }
+        }
+    }
+    convs.reverse();
+    convs
+}
+
+fn render_companion_right(
+    right: &GtkBox,
+    events: &[LogEvent],
+    view: &CompanionView,
+    window: &ApplicationWindow,
+) {
+    while let Some(child) = right.first_child() {
+        right.remove(&child);
+    }
+    match view {
+        CompanionView::Actions => {
+            let title = Label::builder().label("All actions").xalign(0.0).build();
+            title.add_css_class("md-h2");
+            right.append(&title);
+            let mut count = 0;
+            for ev in events {
+                if ev.kind != "action" {
+                    continue;
+                }
+                count += 1;
+                let time = if ev.time.is_empty() { "--" } else { ev.time.as_str() };
+                let row = Label::builder()
+                    .label(format!("{time}   {}", ev.text))
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .build();
+                row.add_css_class("action-row");
+                right.append(&row);
+            }
+            if count == 0 {
+                let empty = Label::builder()
+                    .label("No actions recorded yet.")
+                    .xalign(0.0)
+                    .build();
+                empty.add_css_class("empty");
+                right.append(&empty);
+            }
+        }
+        CompanionView::Conversation(id) => {
+            let mut any = false;
+            for ev in events
+                .iter()
+                .filter(|ev| ev.conversation.as_deref() == Some(id.as_str()))
+            {
+                match ev.kind.as_str() {
+                    "question" => {
+                        any = true;
+                        let label = Label::builder()
+                            .label(&ev.text)
+                            .wrap(true)
+                            .wrap_mode(pango::WrapMode::WordChar)
+                            .selectable(true)
+                            .xalign(0.0)
+                            .halign(Align::Start)
+                            .max_width_chars(100)
+                            .build();
+                        label.add_css_class("user");
+                        right.append(&label);
+                    }
+                    "answer" => {
+                        any = true;
+                        let answer_box = GtkBox::new(Orientation::Vertical, 4);
+                        render_markdown_into(&answer_box, &ev.text, window);
+                        right.append(&answer_box);
+                        if let Some(note) = &ev.note {
+                            let note_label = Label::builder()
+                                .label(format!("↳ {note}"))
+                                .xalign(0.0)
+                                .wrap(true)
+                                .selectable(true)
+                                .build();
+                            note_label.add_css_class("note");
+                            right.append(&note_label);
+                        }
+                        let mut meta = ev.time.clone();
+                        if let Some(tps) = ev.tps {
+                            meta.push_str(&format!("   ·   {tps:.0} tok/s"));
+                        }
+                        if !meta.trim().is_empty() {
+                            let meta_label = Label::builder().label(meta).xalign(0.0).build();
+                            meta_label.add_css_class("note");
+                            right.append(&meta_label);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !any {
+                let empty = Label::builder()
+                    .label("This conversation has no messages.")
+                    .xalign(0.0)
+                    .build();
+                empty.add_css_class("empty");
+                right.append(&empty);
+            }
+        }
+    }
+}
+
+fn build_companion(app: &Application) {
+    let provider = CssProvider::new();
+    provider.load_from_bytes(&glib::Bytes::from_static(CSS.as_bytes()));
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER,
+        );
+    }
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("LFM3 Companion")
+        .default_width(1080)
+        .default_height(720)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 0);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    header.add_css_class("companion-header");
+    let title = Label::builder()
+        .label("LFM3 Companion")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    title.add_css_class("md-h2");
+    header.append(&title);
+    let companion_settings = load_settings();
+    let pin_check = gtk::CheckButton::with_label("Keep foreground (Ctrl+P)");
+    pin_check.set_active(companion_settings.keep_foreground);
+    header.append(&pin_check);
+    let allow_all_check = gtk::CheckButton::with_label("Allow all commands (Ctrl+Shift+A)");
+    allow_all_check.set_active(companion_settings.allow_all_commands);
+    header.append(&allow_all_check);
+    let refresh_button = Button::with_label("Refresh");
+    header.append(&refresh_button);
+    let open_button = Button::with_label("Open Input");
+    header.append(&open_button);
+    let maximize_button = Button::with_label("Maximize");
+    header.append(&maximize_button);
+    root.append(&header);
+
+    let paned = gtk::Paned::new(Orientation::Horizontal);
+    paned.set_vexpand(true);
+    paned.set_position(320);
+
+    let left_box = GtkBox::new(Orientation::Vertical, 2);
+    left_box.set_margin_top(6);
+    left_box.set_margin_bottom(6);
+    left_box.set_margin_start(6);
+    left_box.set_margin_end(6);
+    let left_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_width(280)
+        .child(&left_box)
+        .build();
+
+    let right_box = GtkBox::new(Orientation::Vertical, 10);
+    right_box.set_margin_top(14);
+    right_box.set_margin_bottom(14);
+    right_box.set_margin_start(16);
+    right_box.set_margin_end(16);
+    let right_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .hexpand(true)
+        .child(&right_box)
+        .build();
+
+    paned.set_start_child(Some(&left_scroll));
+    paned.set_end_child(Some(&right_scroll));
+    paned.set_resize_start_child(false);
+    paned.set_shrink_start_child(false);
+    root.append(&paned);
+    window.set_child(Some(&root));
+
+    let events = Rc::new(RefCell::new(load_events()));
+    let view = Rc::new(RefCell::new(CompanionView::Actions));
+
+    let render_right: Rc<dyn Fn()> = {
+        let events = events.clone();
+        let view = view.clone();
+        let right_box = right_box.clone();
+        let window = window.clone();
+        Rc::new(move || {
+            render_companion_right(&right_box, &events.borrow(), &view.borrow(), &window);
+        })
+    };
+
+    let build_left: Rc<dyn Fn()> = {
+        let events = events.clone();
+        let view = view.clone();
+        let left_box = left_box.clone();
+        let render_right = render_right.clone();
+        Rc::new(move || {
+            while let Some(child) = left_box.first_child() {
+                left_box.remove(&child);
+            }
+            let heading = Label::builder().label("History").xalign(0.0).build();
+            heading.add_css_class("pane-title");
+            left_box.append(&heading);
+
+            let actions_button = Button::new();
+            actions_button.add_css_class("conv-btn");
+            let actions_label = Label::builder()
+                .label("All actions")
+                .xalign(0.0)
+                .halign(Align::Start)
+                .build();
+            actions_button.set_child(Some(&actions_label));
+            {
+                let view = view.clone();
+                let render_right = render_right.clone();
+                actions_button.connect_clicked(move |_| {
+                    *view.borrow_mut() = CompanionView::Actions;
+                    render_right();
+                });
+            }
+            left_box.append(&actions_button);
+
+            let convs = companion_conversations(&events.borrow());
+            if convs.is_empty() {
+                let empty = Label::builder()
+                    .label("No conversations yet.")
+                    .xalign(0.0)
+                    .build();
+                empty.add_css_class("empty");
+                left_box.append(&empty);
+            }
+            for (conv_id, time, question) in convs {
+                let button = Button::new();
+                button.add_css_class("conv-btn");
+                let vbox = GtkBox::new(Orientation::Vertical, 1);
+                let one_line: String = question
+                    .replace('\n', " ")
+                    .chars()
+                    .take(70)
+                    .collect();
+                let snippet = if one_line.trim().is_empty() {
+                    "(empty question)".to_string()
+                } else {
+                    one_line
+                };
+                let question_label = Label::builder()
+                    .label(snippet)
+                    .xalign(0.0)
+                    .halign(Align::Start)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .build();
+                question_label.add_css_class("conv-title");
+                let time_label = Label::builder()
+                    .label(format!("Conversation · {time}"))
+                    .xalign(0.0)
+                    .halign(Align::Start)
+                    .build();
+                time_label.add_css_class("conv-sub");
+                vbox.append(&question_label);
+                vbox.append(&time_label);
+                button.set_child(Some(&vbox));
+                {
+                    let view = view.clone();
+                    let render_right = render_right.clone();
+                    let conv_id = conv_id.clone();
+                    button.connect_clicked(move |_| {
+                        *view.borrow_mut() = CompanionView::Conversation(conv_id.clone());
+                        render_right();
+                    });
+                }
+                left_box.append(&button);
+            }
+        })
+    };
+
+    build_left();
+    render_right();
+
+    {
+        let events = events.clone();
+        let build_left = build_left.clone();
+        let render_right = render_right.clone();
+        refresh_button.connect_clicked(move |_| {
+            *events.borrow_mut() = load_events();
+            build_left();
+            render_right();
+        });
+    }
+    {
+        let pin_check = pin_check.clone();
+        pin_check.connect_toggled(move |check| {
+            let mut settings = load_settings();
+            settings.keep_foreground = check.is_active();
+            save_settings(&settings);
+        });
+    }
+    {
+        let allow_all_check = allow_all_check.clone();
+        allow_all_check.connect_toggled(move |check| {
+            let mut settings = load_settings();
+            settings.allow_all_commands = check.is_active();
+            save_settings(&settings);
+        });
+    }
+    open_button.connect_clicked(move |_| {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe).spawn();
+        }
+    });
+    {
+        let window = window.clone();
+        let maximized = Rc::new(Cell::new(false));
+        maximize_button.connect_clicked(move |button| {
+            if maximized.get() {
+                window.unfullscreen();
+                maximized.set(false);
+                button.set_label("Maximize");
+            } else {
+                window.fullscreen();
+                maximized.set(true);
+                button.set_label("Restore");
+            }
+        });
+    }
+
+    window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_list_items_are_preserved() {
+        let blocks = parse_markdown(
+            "Found many files:\n\n- `a/one.txt`\n- two\n- **three**\n\nWould you like details?",
+        );
+        let items: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { text, marker, .. } => {
+                    assert_eq!(marker, "•");
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].contains("a/one.txt"), "{:?}", items);
+        assert_eq!(items[1], "two");
+        assert!(items[2].contains("<b>three</b>"), "{:?}", items);
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MdBlock::Paragraph(p) if p.contains("Found many files"))));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, MdBlock::Paragraph(p) if p.contains("Would you like details"))));
+    }
+
+    #[test]
+    fn loose_and_ordered_lists_work() {
+        let blocks = parse_markdown("1. first\n2. second\n\n- loose one\n\n- loose two\n");
+        let items: Vec<(String, String)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { marker, text, .. } => {
+                    Some((marker.clone(), text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], ("1.".to_string(), "first".to_string()));
+        assert_eq!(items[1], ("2.".to_string(), "second".to_string()));
+        assert_eq!(items[2], ("•".to_string(), "loose one".to_string()));
+        assert_eq!(items[3], ("•".to_string(), "loose two".to_string()));
+    }
+
+    #[test]
+    fn nested_list_parent_comes_before_children() {
+        let blocks = parse_markdown(
+            "Your **~/Downloads** folder contains:\n\n- `LiaomiShare` (directory)\n- Two JPEG files:\n  - `1797786825326.jpg`\n  - `1797787063540.jpg`\n\nLet me know if you'd like to view any of these.",
+        );
+        let items: Vec<(usize, String)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { indent, text, .. } => Some((*indent, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items[0].0, 0);
+        assert!(items[0].1.contains("LiaomiShare"), "{items:?}");
+        assert_eq!(items[1].0, 0);
+        assert!(items[1].1.contains("Two JPEG files"), "{items:?}");
+        assert_eq!(items[2].0, 1);
+        assert!(items[2].1.contains("1797786825326.jpg"), "{items:?}");
+        assert_eq!(items[3].0, 1);
+        assert!(items[3].1.contains("1797787063540.jpg"), "{items:?}");
+    }
+
+    #[test]
+    fn fuzzy_score_matches_fzf_style_subsequences() {
+        assert!(fuzzy_score("brave web browser", "bwb").is_some());
+        assert!(fuzzy_score("brave web browser", "brwsr").is_some());
+        assert!(fuzzy_score("calculator", "calc").unwrap() > fuzzy_score("calculator", "clr").unwrap());
+        assert!(fuzzy_score("calculator", "xyz").is_none());
+    }
+
+    #[test]
+    fn code_blocks_and_headings_parse() {
+        let blocks = parse_markdown("## Title\n\n```bash\nls -la\n```\n\nUse `df -h` now.");
+        assert!(matches!(&blocks[0], MdBlock::Heading { level: 2, text } if text == "Title"));
+        assert!(matches!(&blocks[1], MdBlock::Code { lang, code } if lang == "bash" && code == "ls -la"));
+        assert!(matches!(&blocks[2], MdBlock::Paragraph(p) if p.contains("<tt>df -h</tt>")));
+    }
+
+    #[test]
+    fn history_navigation_walks_older_and_newer() {
+        let ids = vec!["c".to_string(), "b".to_string(), "a".to_string()];
+        // Default fresh conversation: Up opens the most recent past one, Down does nothing.
+        assert_eq!(history_step(&ids, None, true), Some(Some("c".to_string())));
+        assert_eq!(history_step(&ids, None, false), None);
+        // Up walks older (higher index); stops at the oldest.
+        assert_eq!(history_step(&ids, Some("c"), true), Some(Some("b".to_string())));
+        assert_eq!(history_step(&ids, Some("b"), true), Some(Some("a".to_string())));
+        assert_eq!(history_step(&ids, Some("a"), true), None);
+        // Down walks newer; down past the most recent returns to a fresh blank conversation.
+        assert_eq!(history_step(&ids, Some("a"), false), Some(Some("b".to_string())));
+        assert_eq!(history_step(&ids, Some("b"), false), Some(Some("c".to_string())));
+        assert_eq!(history_step(&ids, Some("c"), false), Some(None));
+        // Empty history: nothing to browse either way.
+        assert_eq!(history_step(&[], None, true), None);
+        assert_eq!(history_step(&[], None, false), None);
+    }
+
+    #[test]
+    fn conversation_ids_are_ordered_by_recent_activity() {
+        let ev = |kind: &str, conv: Option<&str>| LogEvent {
+            time: String::new(),
+            kind: kind.to_string(),
+            conversation: conv.map(str::to_string),
+            text: String::new(),
+            note: None,
+            tps: None,
+        };
+        let events = vec![
+            ev("question", Some("a")),
+            ev("action", Some("a")),
+            ev("question", Some("b")),
+            ev("answer", Some("a")), // a becomes the most recent conversation
+            ev("question", Some("")),
+            ev("question", None),
+            ev("question", Some("c")),
+        ];
+        assert_eq!(
+            conversation_ids_newest_first(&events),
+            vec!["c".to_string(), "a".to_string(), "b".to_string()]
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+    if args.first().map(String::as_str) == Some("--companion") {
+        let app = Application::builder().application_id(COMPANION_APP_ID).build();
+        app.connect_activate(build_companion);
+        // GApplication would reject our custom --companion flag, so run with a
+        // clean argv (program name only).
+        let clean_args = ["lfm3-gtk"];
+        let _ = app.run_with_args(&clean_args);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--ask") {
+        let question = args[1..].join(" ");
+        let auto_approve = load_settings().allow_all_commands;
+        match backend::ask_with_options(&[], &question, None, None, auto_approve) {
+            Ok(result) => {
+                println!("{}", result.answer);
+                if let Some(note) = result.tools_note {
+                    eprintln!("↳ {note}");
+                }
+                if let Some(note) = result.tldr_note {
+                    eprintln!("↳ {note}");
+                }
+                if let Some(tps) = result.tokens_per_second {
+                    eprintln!("↳ {tps:.0} tok/s");
+                }
+                for report in &result.search_reports {
+                    eprintln!("↳ HTML report: {report}");
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--help")
+        || args.first().map(String::as_str) == Some("-h")
+    {
+        println!("Usage: lfm3-gtk               # open the overlay input bar");
+        println!("       lfm3-gtk --companion   # open the history / actions companion");
+        println!("       lfm3-gtk --ask Q…     # ask one question in the terminal");
+        println!(
+            "Overlay keys: Tab Apps/AI · ↑/↓ conversation history (AI) · Ctrl+P pin/keep foreground · Ctrl+Shift+A allow all commands · Ctrl+M companion · Esc close"
+        );
+        println!(
+            "Profiles (auto-selected): quick · detailed · deep (thinking on) · creative — prefix a question with /quick, /detailed, /deep or /creative to force one"
+        );
+        println!("Type /settings in the input bar to edit the Exa API key and enable/disable tools");
+        return;
+    }
+
+    // XWayland allows placing the window at the bottom-left and gives us a
+    // composited ARGB surface for the transparent background. GNOME's native
+    // Wayland session does not let regular clients choose their position.
+    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+
+    let app = Application::builder().application_id(APP_ID).build();
+    let window_holder: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    app.connect_activate(move |app| {
+        if let Some(window) = window_holder.borrow().as_ref() {
+            // Already open (second launch via hotkey/launcher): bring it back.
+            window.present();
+            position_overlay(window);
+            return;
+        }
+        let window = build_ui(app);
+        *window_holder.borrow_mut() = Some(window);
+    });
+    let _ = app.run();
+}
