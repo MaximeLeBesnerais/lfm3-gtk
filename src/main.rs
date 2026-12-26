@@ -8,6 +8,7 @@ use gtk::gio::{self, prelude::AppInfoExt};
 use gtk::glib;
 use gtk::pango;
 use gtk::prelude::*;
+use gtk::gdk::prelude::MonitorExt;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
     EventControllerFocus, EventControllerKey, GestureClick, Image, Label, Orientation, Overlay,
@@ -2624,9 +2625,6 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         .build();
     window.add_css_class("lfm-root");
     let startup_settings = load_settings();
-    // Refresh models.dev metadata in the background when the cache is stale;
-    // never blocks the overlay on network.
-    cloud::spawn_refresh_if_stale();
     let pinned = Rc::new(Cell::new(startup_settings.keep_foreground));
     let allow_all = Arc::new(AtomicBool::new(startup_settings.allow_all_commands));
 
@@ -3714,6 +3712,10 @@ fn build_ui(app: &Application) -> ApplicationWindow {
     refresh_mode();
 
     window.present();
+    // Refresh models.dev metadata only after the overlay is on screen.
+    glib::timeout_add_local_once(Duration::from_millis(200), || {
+        cloud::spawn_refresh_if_stale();
+    });
     position_overlay(&window);
     {
         let window = window.clone();
@@ -4762,7 +4764,13 @@ mod tests {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+    // Use the native Wayland backend when available (faster, proper
+    // compositor integration). X11 is only used on X11 sessions; native
+    // Wayland can be centered via the compositor/hint, not positioned.
+    if std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("GDK_BACKEND").is_none()
+    {
         std::env::set_var("GDK_BACKEND", "x11");
     }
     if args.first().map(String::as_str) == Some("--companion") {
@@ -4819,11 +4827,23 @@ fn main() {
     // XWayland allows placing the window at the bottom-left and gives us a
     // composited ARGB surface for the transparent background. GNOME's native
     // Wayland session does not let regular clients choose their position.
-    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+    // Use the native Wayland backend when available (faster, proper
+    // compositor integration). X11 is only used on X11 sessions; native
+    // Wayland can be centered via the compositor/hint, not positioned.
+    if std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("GDK_BACKEND").is_none()
+    {
         std::env::set_var("GDK_BACKEND", "x11");
     }
 
-    let app = Application::builder().application_id(APP_ID).build();
+    // Launcher overlay: skip GApplication's D-Bus single-instance wait.
+    // A second Super+Space launch while open is rare and more launches opening
+    // a fresh overlay is preferable to ~200-350ms D-Bus startup latency.
+    let app = Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
     let window_holder: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
     app.connect_activate(move |app| {
         if let Some(window) = window_holder.borrow().as_ref() {
