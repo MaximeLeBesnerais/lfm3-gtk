@@ -246,6 +246,22 @@ window.lfm-root.solid-csd {
 .settings-tab:hover { background-color: alpha(@theme_fg_color, 0.08); }
 .settings-tab.active { background-color: rgba(255, 178, 77, 0.22); }
 .settings-page { padding: 4px 10px 4px 4px; }
+.provider-card {
+  background-color: alpha(@theme_fg_color, 0.04);
+  border: 1px solid alpha(@theme_fg_color, 0.10);
+  border-radius: 10px;
+  padding: 9px 10px;
+}
+.provider-row-btn {
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.provider-row-btn:hover { background-color: rgba(255, 178, 77, 0.18); }
+
 .icon { opacity: 0.55; }
 .speed {
   font-size: 10px;
@@ -550,17 +566,7 @@ fn populate_cloud_providers(
 ) {
     combo.remove_all();
     combo.append(Some("auto"), "Auto — first provider with a saved key");
-    let mut ordered: Vec<String> = Vec::new();
-    for id in cloud_key_provider_ids(cfg, catalog) {
-        if catalog.get(&id).is_some() && !ordered.contains(&id) {
-            ordered.push(id);
-        }
-    }
-    for provider in catalog.all_providers() {
-        if !ordered.contains(&provider.id) {
-            ordered.push(provider.id.clone());
-        }
-    }
+    let ordered: Vec<String> = cloud_key_provider_ids(cfg, catalog);
     for id in &ordered {
         let provider = catalog.get(id);
         let name = provider
@@ -679,6 +685,187 @@ impl SettingsTab {
     }
 }
 
+/// Modal picker for any models.dev provider (searchable). Saves the key,
+/// enables cloud AI, selects the provider, and calls `on_added` so the main
+/// settings list refreshes without reopening the dialog.
+#[allow(deprecated)]
+fn show_add_provider_dialog(
+    parent: &Window,
+    catalog: Rc<RefCell<cloud::Catalog>>,
+    on_added: Rc<dyn Fn()>,
+) {
+    let dialog = Window::builder()
+        .title("Add cloud provider")
+        .transient_for(parent)
+        .modal(true)
+        .decorated(false)
+        .default_width(620)
+        .default_height(560)
+        .resizable(true)
+        .build();
+    dialog.add_css_class("lfm-root");
+    DIALOG_COUNT.fetch_add(1, Ordering::SeqCst);
+    {
+        let parent = parent.clone();
+        dialog.connect_destroy(move |_| {
+            let remaining = DIALOG_COUNT.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+            if remaining == 0 {
+                let parent = parent.clone();
+                glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                    if parent.is_visible() {
+                        parent.present();
+                    }
+                });
+            }
+        });
+    }
+    let outer = GtkBox::new(Orientation::Vertical, 0);
+    outer.set_margin_top(18);
+    outer.set_margin_bottom(18);
+    outer.set_margin_start(18);
+    outer.set_margin_end(18);
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("dialoginner");
+    let title = Label::builder().label("Add a cloud provider").xalign(0.0).build();
+    title.add_css_class("md-h2");
+    card.append(&title);
+    let note = Label::builder()
+        .label("Pick any provider from models.dev, paste its API key, then Add. It will be selected in Cloud AI and you can choose its model.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    note.add_css_class("note");
+    card.append(&note);
+    let search = SearchEntry::new();
+    search.set_placeholder_text(Some("Search providers (e.g. openrouter, groq, mistral, xai, kimi)…"));
+    card.append(&search);
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(220)
+        .max_content_height(320)
+        .propagate_natural_height(true)
+        .child(&list)
+        .build();
+    card.append(&scroll);
+    let selected_entry = Entry::new();
+    selected_entry.set_placeholder_text(Some("Selected provider id"));
+    card.append(&selected_entry);
+    let key_row = GtkBox::new(Orientation::Horizontal, 8);
+    let key_entry = Entry::new();
+    key_entry.set_visibility(false);
+    key_entry.set_hexpand(true);
+    key_entry.set_placeholder_text(Some("API key"));
+    let add_btn = Button::with_label("Add provider");
+    add_btn.add_css_class("suggested-action");
+    key_row.append(&key_entry);
+    key_row.append(&add_btn);
+    card.append(&key_row);
+    let status = Label::builder().label("").xalign(0.0).wrap(true).build();
+    status.add_css_class("note");
+    card.append(&status);
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel = Button::with_label("Close");
+    buttons.append(&cancel);
+    card.append(&buttons);
+    outer.append(&card);
+    dialog.set_child(Some(&outer));
+
+    let rebuild: Rc<dyn Fn(&str)> = {
+        let list = list.clone();
+        let selected_entry = selected_entry.clone();
+        let status = status.clone();
+        let catalog = catalog.clone();
+        Rc::new(move |query: &str| {
+            while let Some(child) = list.first_child() {
+                list.remove(&child);
+            }
+            let q = query.trim().to_ascii_lowercase();
+            let catalog_borrow = catalog.borrow();
+            let mut shown = 0;
+            for provider in catalog_borrow.all_providers() {
+                if !q.is_empty()
+                    && !provider.name.to_ascii_lowercase().contains(&q)
+                    && !provider.id.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let label = format!("{}  ·  {} ({} models)", provider.name, provider.id, provider.models.len());
+                let btn = Button::builder().label(&label).halign(Align::Fill).build();
+                btn.add_css_class("provider-row-btn");
+                let provider_id = provider.id.clone();
+                let selected_entry = selected_entry.clone();
+                let status = status.clone();
+                btn.connect_clicked(move |_| {
+                    selected_entry.set_text(&provider_id);
+                    status.set_label(&format!("Selected {provider_id}. Paste its API key and click Add provider."));
+                });
+                list.append(&btn);
+                shown += 1;
+                if shown >= 250 {
+                    break;
+                }
+            }
+            if shown == 0 {
+                let none = Label::builder().label("No matching provider").xalign(0.0).build();
+                none.add_css_class("note");
+                list.append(&none);
+            }
+        })
+    };
+    rebuild("");
+    {
+        let rebuild = rebuild.clone();
+        search.connect_search_changed(move |entry| rebuild(&entry.text()));
+    }
+    {
+        let dialog = dialog.clone();
+        cancel.connect_clicked(move |_| dialog.close());
+    }
+    {
+        let dialog = dialog.clone();
+        let selected_entry = selected_entry.clone();
+        let key_entry = key_entry.clone();
+        let status = status.clone();
+        let catalog = catalog.clone();
+        let on_added = on_added.clone();
+        add_btn.connect_clicked(move |_| {
+            let provider_id = selected_entry.text().trim().to_string();
+            let key = key_entry.text().trim().to_string();
+            if provider_id.is_empty() || provider_id.eq_ignore_ascii_case("auto") {
+                status.set_label("Pick a provider from the list first.");
+                return;
+            }
+            if !cloud::is_valid_api_key(&key) {
+                status.set_label("API keys must be non-empty printable ASCII without spaces or newlines.");
+                return;
+            }
+            let mut settings = load_settings();
+            settings.cloud_ai.set_api_key(&provider_id, &key);
+            settings.cloud_ai.enabled = true;
+            settings.cloud_ai.provider = provider_id.clone();
+            settings.cloud_ai.model.clear();
+            save_settings(&settings);
+            on_added();
+            dialog.close();
+        });
+    }
+    let keys = EventControllerKey::new();
+    let dialog_for_key = dialog.clone();
+    keys.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            dialog_for_key.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dialog.add_controller(keys);
+    dialog.present();
+}
+
 /// Settings dialog opened by `/settings`, `/keys`, `/cloud`, or the
 /// companion's Settings button. Uses a left-hand tab rail + stack so more
 /// options fit without one long scroll.
@@ -795,88 +982,62 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     // ----- Cloud AI tab -----
     let cloud_page = GtkBox::new(Orientation::Vertical, 10);
     cloud_page.add_css_class("settings-page");
-    let cloud_title = Label::builder()
-        .label("Cloud AI (optional — Kimi/Moonshot, OpenCode Zen, models.dev)")
-        .xalign(0.0)
-        .build();
+    let cloud_title = Label::builder().label("Cloud AI").xalign(0.0).build();
     cloud_title.add_css_class("md-h2");
     cloud_page.append(&cloud_title);
 
-    let cloud_check = gtk::CheckButton::with_label(
-        "Use cloud AI when online (automatic fallback to local LFM3 when offline/unavailable)",
-    );
-    cloud_check.set_active(cfg.cloud_ai.enabled);
-    cloud_page.append(&cloud_check);
-
-    let cloud_note = Label::builder()
-        .label(format!(
-            "Provider/model metadata is fetched from models.dev in the background and cached at {} (refreshed daily; bundled Kimi/OpenCode list is used offline). Leave API key boxes blank to keep existing keys; use the API Keys tab to add/replace/clear them.",
-            cloud::cache_path().display()
-        ))
+    let cloud_intro = Label::builder()
+        .label("Use a cloud model when online. Offline, or if the provider fails, LFM3 quietly falls back to the local model.")
         .xalign(0.0)
         .wrap(true)
         .build();
-    cloud_note.add_css_class("note");
-    cloud_page.append(&cloud_note);
+    cloud_intro.add_css_class("note");
+    cloud_page.append(&cloud_intro);
+
+    let cloud_check = gtk::CheckButton::with_label("Use cloud AI when online");
+    cloud_check.set_active(cfg.cloud_ai.enabled);
+    cloud_page.append(&cloud_check);
 
     let configured_provider = {
         let provider = cfg.cloud_ai.provider.trim();
-        if provider.is_empty() {
-            "auto".to_string()
-        } else {
-            provider.to_string()
-        }
+        if provider.is_empty() { "auto".to_string() } else { provider.to_string() }
     };
 
-    let provider_row = GtkBox::new(Orientation::Horizontal, 8);
-    let provider_label = Label::builder().label("Provider").xalign(0.0).build();
-    provider_label.set_size_request(72, -1);
+    let provider_row = GtkBox::new(Orientation::Horizontal, 10);
+    let provider_label = Label::builder().label("Provider").xalign(0.0).width_chars(10).build();
     let provider_combo = ComboBoxText::new();
     provider_combo.set_hexpand(true);
-    populate_cloud_providers(
-        &provider_combo,
-        &cfg.cloud_ai,
-        &catalog.borrow(),
-        &configured_provider,
-    );
+    populate_cloud_providers(&provider_combo, &cfg.cloud_ai, &catalog.borrow(), &configured_provider);
     provider_row.append(&provider_label);
     provider_row.append(&provider_combo);
     cloud_page.append(&provider_row);
 
-    let model_row = GtkBox::new(Orientation::Horizontal, 8);
-    let model_label = Label::builder().label("Model").xalign(0.0).build();
-    model_label.set_size_request(72, -1);
+    let model_row = GtkBox::new(Orientation::Horizontal, 10);
+    let model_label = Label::builder().label("Model").xalign(0.0).width_chars(10).build();
     let model_combo = ComboBoxText::new();
     model_combo.set_hexpand(true);
-    populate_cloud_models(
-        &model_combo,
-        &configured_provider,
-        &catalog.borrow(),
-        &cfg.cloud_ai.model,
-    );
+    populate_cloud_models(&model_combo, &configured_provider, &catalog.borrow(), &cfg.cloud_ai.model);
     model_row.append(&model_label);
     model_row.append(&model_combo);
     cloud_page.append(&model_row);
 
-    let provider_note = Label::builder()
-        .label("Auto picks the first provider with a saved key (Kimi/Moonshot, Kimi China, OpenCode Zen, then other saved providers). Provider/model changes apply to the next question; Auto uses the provider's recommended model.")
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    provider_note.add_css_class("note");
-    cloud_page.append(&provider_note);
     {
         let catalog = catalog.clone();
         let model_combo = model_combo.clone();
         provider_combo.connect_changed(move |combo| {
-            let provider_id = combo
-                .active_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "auto".to_string());
-            let catalog = catalog.borrow();
-            populate_cloud_models(&model_combo, &provider_id, &catalog, "");
+            let provider_id = combo.active_id().map(|id| id.to_string()).unwrap_or_else(|| "auto".to_string());
+            populate_cloud_models(&model_combo, &provider_id, &catalog.borrow(), "");
         });
     }
+
+    let manage_hint = Label::builder()
+        .label("Add providers and manage API keys in the Providers & Keys tab.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    manage_hint.add_css_class("note");
+    cloud_page.append(&manage_hint);
+
     let cloud_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
@@ -886,350 +1047,194 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         .build();
     stack.add_named(&cloud_scroll, Some(SettingsTab::CloudAi.name()));
 
-    // ----- API Keys tab -----
+    // ----- API Keys / Providers tab -----
     let keys_page = GtkBox::new(Orientation::Vertical, 10);
     keys_page.add_css_class("settings-page");
-    let keys_title = Label::builder().label("API Keys").xalign(0.0).build();
+    let keys_title = Label::builder().label("Providers & Keys").xalign(0.0).build();
     keys_title.add_css_class("md-h2");
     keys_page.append(&keys_title);
 
-    let cloud_keys_title = Label::builder()
-        .label("Cloud provider keys (masked; never logged)")
-        .xalign(0.0)
-        .build();
-    cloud_keys_title.add_css_class("md-h3");
-    keys_page.append(&cloud_keys_title);
-
-    // Compact sub-tabs: current providers vs full models.dev catalog picker.
-    let keys_switch = StackSwitcher::new();
-    keys_switch.set_halign(Align::Start);
-    let keys_stack = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .transition_duration(120)
-        .vhomogeneous(false)
-        .hhomogeneous(true)
-        .build();
-    keys_switch.set_stack(Some(&keys_stack));
-    keys_page.append(&keys_switch);
-
-    let current_keys_page = GtkBox::new(Orientation::Vertical, 8);
-    let add_provider_page = GtkBox::new(Orientation::Vertical, 8);
-    keys_stack.add_titled(&current_keys_page, Some("current"), "Current providers");
-    keys_stack.add_titled(&add_provider_page, Some("catalog"), "Add provider");
-
-    // ----- Add provider page: every models.dev provider, searchable -----
-    let add_note = Label::builder()
-        .label("Choose any provider from models.dev, paste its API key, then Save / Add. The provider is added to Current providers and selected in Cloud AI.")
+    let keys_hint = Label::builder()
+        .label("Saved keys are stored only in config.json (chmod 600), shown masked, and never logged.")
         .xalign(0.0)
         .wrap(true)
         .build();
-    add_note.add_css_class("note");
-    add_provider_page.append(&add_note);
-    let add_search = SearchEntry::new();
-    add_search.set_placeholder_text(Some("Search providers (e.g. openrouter, groq, mistral, grok, kimi)…"));
-    add_search.set_hexpand(true);
-    add_provider_page.append(&add_search);
-    let add_list = GtkBox::new(Orientation::Vertical, 2);
-    let add_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_height(180)
-        .max_content_height(300)
-        .propagate_natural_height(true)
-        .child(&add_list)
-        .build();
-    add_provider_page.append(&add_scroll);
-    let add_provider_row = GtkBox::new(Orientation::Horizontal, 8);
-    let add_provider_entry = Entry::new();
-    add_provider_entry.set_placeholder_text(Some("Selected provider id"));
-    add_provider_entry.set_width_chars(26);
-    let add_key_entry = Entry::new();
-    add_key_entry.set_visibility(false);
-    add_key_entry.set_hexpand(true);
-    add_key_entry.set_placeholder_text(Some("Paste API key for the selected provider"));
-    let add_button = Button::with_label("Save & add provider");
-    add_button.add_css_class("suggested-action");
-    add_provider_row.append(&add_provider_entry);
-    add_provider_row.append(&add_key_entry);
-    add_provider_row.append(&add_button);
-    add_provider_page.append(&add_provider_row);
-    let add_status = Label::builder().label("").xalign(0.0).wrap(true).build();
-    add_status.add_css_class("note");
-    add_provider_page.append(&add_status);
-    let add_providers_state: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    let rebuild_add_providers: Rc<dyn Fn(&str)> = {
-        let add_list = add_list.clone();
-        let add_provider_entry = add_provider_entry.clone();
-        let add_status = add_status.clone();
-        let add_providers_state = add_providers_state.clone();
+    keys_hint.add_css_class("note");
+    keys_page.append(&keys_hint);
+
+    // Rebuildable current-provider rows.
+    let provider_rows_box = GtkBox::new(Orientation::Vertical, 8);
+    keys_page.append(&provider_rows_box);
+    let rebuild_provider_rows: Rc<dyn Fn()> = {
+        let provider_rows_box = provider_rows_box.clone();
         let catalog = catalog.clone();
-        let cfg_cloud = cfg.cloud_ai.clone();
-        Rc::new(move |query: &str| {
-            while let Some(child) = add_list.first_child() {
-                add_list.remove(&child);
+        Rc::new(move || {
+            while let Some(child) = provider_rows_box.first_child() {
+                provider_rows_box.remove(&child);
             }
-            add_providers_state.borrow_mut().clear();
-            let query = query.trim().to_ascii_lowercase();
+            let cfg_now = load_settings();
             let catalog_borrow = catalog.borrow();
-            let mut shown = 0usize;
-            for provider in catalog_borrow.all_providers() {
-                if !query.is_empty()
-                    && !provider.name.to_ascii_lowercase().contains(&query)
-                    && !provider.id.to_ascii_lowercase().contains(&query)
-                {
-                    continue;
-                }
-                let keyed = cfg_cloud.api_key(&provider.id).is_some();
-                let label = format!(
-                    "{}{}  ·  {} providers models",
-                    provider.name,
-                    if keyed { "  (key saved)" } else { "" },
-                    provider.models.len()
-                );
-                let button = Button::builder().label(&label).halign(Align::Fill).build();
-                button.add_css_class("model-row-btn");
-                let provider_id = provider.id.clone();
-                let provider_name = provider.name.clone();
-                let add_provider_entry = add_provider_entry.clone();
-                let add_status = add_status.clone();
-                button.connect_clicked(move |clicked| {
-                    add_provider_entry.set_text(&provider_id);
-                    add_status.set_label(&format!(
-                        "Selected {}. Paste a key and click Save & add provider.",
-                        provider_name
-                    ));
-                    clicked.remove_css_class("selected");
-                });
-                add_list.append(&button);
-                add_providers_state.borrow_mut().push((provider.id.clone(), button));
-                shown += 1;
-                if shown >= 250 {
-                    break;
-                }
-            }
-            if shown == 0 {
-                let none = Label::builder()
-                    .label("No models.dev provider matches this search")
-                    .xalign(0.0)
+            let ids = cloud_key_provider_ids(&cfg_now.cloud_ai, &catalog_borrow);
+            for provider_id in ids {
+                let provider_name = cloud_provider_label(&provider_id, &catalog_borrow);
+                let env_names = catalog_borrow
+                    .get(&provider_id)
+                    .map(|p| p.env.clone())
+                    .unwrap_or_default();
+                let card = GtkBox::new(Orientation::Vertical, 5);
+                card.add_css_class("provider-card");
+                let top = GtkBox::new(Orientation::Horizontal, 8);
+                let name = Label::builder().label(provider_name).xalign(0.0).hexpand(true).build();
+                let status = Label::builder()
+                    .label(cloud_key_status_text(&cfg_now.cloud_ai, &provider_id, &env_names))
+                    .xalign(1.0)
                     .build();
-                none.add_css_class("note");
-                add_list.append(&none);
-            }
-        })
-    };
-    rebuild_add_providers("");
-    {
-        let rebuild_add_providers = rebuild_add_providers.clone();
-        add_search.connect_search_changed(move |search| {
-            rebuild_add_providers(&search.text());
-        });
-    }
-    // Clicking Add provider also triggers a catalog refresh if it was stale.
-    {
-        let add_switch = keys_switch.clone();
-        let add_search = add_search.clone();
-        let rebuild_add_providers = rebuild_add_providers.clone();
-        let catalog = catalog.clone();
-        let keys_stack_for_signal = keys_stack.clone();
-        let keys_stack = keys_stack.clone();
-        let add_status = add_status.clone();
-        keys_stack_for_signal.connect_visible_child_name_notify(move |_| {
-            if keys_stack.visible_child_name().as_deref() == Some("catalog") {
-                cloud::spawn_refresh_if_stale();
-                if cloud::is_refreshing() {
-                    let catalog = catalog.clone();
-                    let rebuild_add_providers = rebuild_add_providers.clone();
-                    let add_search = add_search.clone();
-                    let add_status = add_status.clone();
-                    glib::timeout_add_local(Duration::from_millis(300), move || {
-                        if cloud::is_refreshing() {
-                            return glib::ControlFlow::Continue;
+                status.add_css_class("note");
+                let clear_btn = Button::with_label("Clear");
+                clear_btn.add_css_class("smallbtn");
+                clear_btn.set_sensitive(cfg_now.cloud_ai.api_key(&provider_id).is_some());
+                top.append(&name);
+                top.append(&status);
+                top.append(&clear_btn);
+                card.append(&top);
+
+                let entry_row = GtkBox::new(Orientation::Horizontal, 8);
+                let entry = Entry::new();
+                entry.set_visibility(false);
+                entry.set_hexpand(true);
+                entry.set_placeholder_text(Some("Paste API key to save or replace"));
+                let save_btn = Button::with_label("Save key");
+                save_btn.add_css_class("smallbtn");
+                entry_row.append(&entry);
+                entry_row.append(&save_btn);
+                card.append(&entry_row);
+                provider_rows_box.append(&card);
+
+                {
+                    let provider_id = provider_id.clone();
+                    let entry = entry.clone();
+                    let status = status.clone();
+                    let save_btn = save_btn.clone();
+                    save_btn.connect_clicked(move |_| {
+                        let key = entry.text().trim().to_string();
+                        if !cloud::is_valid_api_key(&key) {
+                            status.set_label("Invalid key (use printable ASCII, no spaces)");
+                            return;
                         }
-                        *catalog.borrow_mut() = cloud::load_catalog();
-                        rebuild_add_providers(&add_search.text());
-                        add_status.set_label("Provider catalog refreshed from models.dev.");
-                        glib::ControlFlow::Break
+                        let mut settings = load_settings();
+                        settings.cloud_ai.set_api_key(&provider_id, &key);
+                        save_settings(&settings);
+                        entry.set_text("");
+                        status.set_label(&cloud_key_status_text(&settings.cloud_ai, &provider_id, &[]));
+                    });
+                }
+                {
+                    let provider_id = provider_id.clone();
+                    let entry = entry.clone();
+                    let status = status.clone();
+                    let clear_btn_for_click = clear_btn.clone();
+                    clear_btn.connect_clicked(move |_| {
+                        let mut settings = load_settings();
+                        settings.cloud_ai.clear_api_key(&provider_id);
+                        save_settings(&settings);
+                        entry.set_text("");
+                        status.set_label("Not saved");
+                        clear_btn_for_click.set_sensitive(false);
                     });
                 }
             }
-        });
-        let _ = add_switch;
-    }
+        })
+    };
+    rebuild_provider_rows();
 
-    let mut key_rows: Vec<(String, Entry)> = Vec::new();
+    let add_row = GtkBox::new(Orientation::Horizontal, 8);
+    let add_provider_btn = Button::with_label("Add provider…");
+    add_provider_btn.add_css_class("suggested-action");
+    add_row.append(&add_provider_btn);
+    keys_page.append(&add_row);
     {
-        let catalog_borrow = catalog.borrow();
-        let provider_ids = cloud_key_provider_ids(&cfg.cloud_ai, &catalog_borrow);
-        for provider_id in provider_ids {
-            let env_names: Vec<String> = catalog_borrow
-                .get(&provider_id)
-                .map(|provider| provider.env.clone())
-                .unwrap_or_default();
-            let row = GtkBox::new(Orientation::Vertical, 3);
-            let top = GtkBox::new(Orientation::Horizontal, 8);
-            let name_label = Label::builder()
-                .label(cloud_provider_label(&provider_id, &catalog_borrow))
-                .xalign(0.0)
-                .build();
-            name_label.set_hexpand(true);
-            let saved = cfg.cloud_ai.api_key(&provider_id).is_some();
-            let status_label = Label::builder()
-                .label(cloud_key_status_text(&cfg.cloud_ai, &provider_id, &env_names))
-                .xalign(1.0)
-                .build();
-            status_label.add_css_class("note");
-            let clear_button = Button::with_label("Clear");
-            clear_button.add_css_class("smallbtn");
-            clear_button.set_sensitive(saved);
-            clear_button.set_tooltip_text(Some("Delete the saved API key for this provider"));
-            top.append(&name_label);
-            top.append(&status_label);
-            top.append(&clear_button);
-
-            let key_entry = Entry::new();
-            key_entry.set_visibility(false);
-            key_entry.set_hexpand(true);
-            key_entry.set_placeholder_text(Some(
-                "Paste new API key to save/replace (leave blank to keep current)",
-            ));
-            key_entry.set_tooltip_text(Some(
-                "Stored only in config.json (chmod 600); never displayed in full or logged",
-            ));
-            row.append(&top);
-            row.append(&key_entry);
-            current_keys_page.append(&row);
-
-            {
-                let provider_id = provider_id.clone();
-                let key_entry = key_entry.clone();
-                let status_label = status_label.clone();
-                let click_button = clear_button.clone();
-                clear_button.connect_clicked(move |_| {
-                    let mut settings = load_settings();
-                    settings.cloud_ai.clear_api_key(&provider_id);
-                    save_settings(&settings);
-                    key_entry.set_text("");
-                    status_label.set_label(&cloud_key_status_text(
-                        &settings.cloud_ai,
-                        &provider_id,
-                        &env_names,
-                    ));
-                    click_button.set_sensitive(false);
-                });
-            }
-            key_rows.push((provider_id, key_entry));
-        }
-    }
-
-    // Save & add provider from the catalog tab.
-    {
-        let add_provider_entry = add_provider_entry.clone();
-        let add_key_entry = add_key_entry.clone();
-        let add_status = add_status.clone();
-        let form_error = form_error.clone();
+        let parent_window = dialog.clone();
         let catalog = catalog.clone();
-        let keys_stack = keys_stack.clone();
-        let keys_switch = keys_switch.clone();
-        let cloud_check = cloud_check.clone();
-        let provider_combo = provider_combo.clone();
-        let model_combo = model_combo.clone();
-        let add_button = add_button.clone();
-        add_button.connect_clicked(move |_| {
-            let provider_id = add_provider_entry.text().trim().to_string();
-            let key = add_key_entry.text().trim().to_string();
-            if provider_id.is_empty() || provider_id.eq_ignore_ascii_case("auto") {
-                add_status.set_label("Pick a provider from the list or enter its models.dev id.");
-                return;
-            }
-            if !cloud::is_valid_api_key(&key) {
-                form_error.set_label(
-                    "API keys must be non-empty printable ASCII without spaces or newlines.",
-                );
-                form_error.set_visible(true);
-                return;
-            }
-            let mut settings = load_settings();
-            settings.cloud_ai.set_api_key(&provider_id, &key);
-            // Adding a provider via this flow is an explicit opt-in to cloud use.
-            settings.cloud_ai.enabled = true;
-            save_settings(&settings);
-            form_error.set_visible(false);
-            add_key_entry.set_text("");
-            add_status.set_label(&format!(
-                "Added {provider_id}. It is selected for Cloud AI and listed under Current providers."
-            ));
-            cloud_check.set_active(true);
-            {
-                let catalog = catalog.borrow();
-                populate_cloud_providers(&provider_combo, &settings.cloud_ai, &catalog, &provider_id);
-                populate_cloud_models(&model_combo, &provider_id, &catalog, "");
-            }
-            keys_stack.set_visible_child_name("current");
-            let _ = keys_switch;
-            // Reload the dialog's current-provider rows by reopening on the
-            // same tab is avoided; tell the user to Save/close or reopen.
+        let rebuild_provider_rows = rebuild_provider_rows.clone();
+        add_provider_btn.connect_clicked(move |_| {
+            show_add_provider_dialog(&parent_window, catalog.clone(), {
+                let rebuild_provider_rows = rebuild_provider_rows.clone();
+                Rc::new(move || rebuild_provider_rows())
+            });
         });
     }
 
-    let key_title = Label::builder()
-        .label("Exa API key (web_search)")
-        .xalign(0.0)
-        .build();
-    key_title.add_css_class("md-h3");
-    keys_page.append(&key_title);
+    let exa_card = GtkBox::new(Orientation::Vertical, 5);
+    exa_card.add_css_class("provider-card");
+    let exa_top = GtkBox::new(Orientation::Horizontal, 8);
+    let exa_title = Label::builder().label("Exa — web_search").xalign(0.0).hexpand(true).build();
     let exa_saved = !cfg.exa_api_key.trim().is_empty();
     let exa_status_text = if exa_saved {
         format!("Saved: {}", config::mask_api_key(&cfg.exa_api_key))
     } else if std::env::var_os("EXA_API_KEY").is_some() {
-        "Using env var EXA_API_KEY (no key saved)".to_string()
+        "Using env var EXA_API_KEY".to_string()
     } else {
         "Not saved".to_string()
     };
-    let exa_top = GtkBox::new(Orientation::Horizontal, 8);
-    let exa_status_label = Label::builder()
-        .label(exa_status_text)
-        .xalign(1.0)
-        .hexpand(true)
-        .build();
+    let exa_status_label = Label::builder().label(exa_status_text).xalign(1.0).build();
     exa_status_label.add_css_class("note");
     let exa_clear_button = Button::with_label("Clear");
     exa_clear_button.add_css_class("smallbtn");
     exa_clear_button.set_sensitive(exa_saved);
+    exa_top.append(&exa_title);
     exa_top.append(&exa_status_label);
     exa_top.append(&exa_clear_button);
-    keys_page.append(&exa_top);
+    exa_card.append(&exa_top);
+    let exa_row = GtkBox::new(Orientation::Horizontal, 8);
     let exa_entry = Entry::new();
     exa_entry.set_visibility(false);
-    exa_entry.set_placeholder_text(Some(
-        "Paste new Exa API key (leave blank to keep current / use env var)",
-    ));
-    keys_page.append(&exa_entry);
+    exa_entry.set_hexpand(true);
+    exa_entry.set_placeholder_text(Some("Paste Exa API key to save or replace"));
+    let exa_save_btn = Button::with_label("Save key");
+    exa_save_btn.add_css_class("smallbtn");
+    exa_row.append(&exa_entry);
+    exa_row.append(&exa_save_btn);
+    exa_card.append(&exa_row);
+    keys_page.append(&exa_card);
     {
         let exa_entry = exa_entry.clone();
         let exa_status_label = exa_status_label.clone();
-        let exa_clear_for_click = exa_clear_button.clone();
+        let exa_clear_button = exa_clear_button.clone();
+        exa_save_btn.connect_clicked(move |_| {
+            let key = exa_entry.text().trim().to_string();
+            if !cloud::is_valid_api_key(&key) {
+                exa_status_label.set_label("Invalid key (use printable ASCII, no spaces)");
+                return;
+            }
+            let mut settings = load_settings();
+            settings.exa_api_key = key;
+            save_settings(&settings);
+            exa_entry.set_text("");
+            exa_status_label.set_label(&format!(
+                "Saved: {}",
+                config::mask_api_key(&settings.exa_api_key)
+            ));
+            exa_clear_button.set_sensitive(true);
+        });
+    }
+    {
+        let exa_entry = exa_entry.clone();
+        let exa_status_label = exa_status_label.clone();
+        let exa_clear_btn = exa_clear_button.clone();
         exa_clear_button.connect_clicked(move |_| {
             let mut settings = load_settings();
             settings.exa_api_key.clear();
             save_settings(&settings);
             exa_entry.set_text("");
-            let text = if std::env::var_os("EXA_API_KEY").is_some() {
-                "Using env var EXA_API_KEY (no key saved)".to_string()
+            exa_status_label.set_label(if std::env::var_os("EXA_API_KEY").is_some() {
+                "Using env var EXA_API_KEY"
             } else {
-                "Not saved".to_string()
-            };
-            exa_status_label.set_label(&text);
-            exa_clear_for_click.set_sensitive(false);
+                "Not saved"
+            });
+            exa_clear_btn.set_sensitive(false);
         });
     }
-    let key_note = Label::builder()
-        .label("Used only by the web_search tool for local Exa requests; stored in config.json (chmod 600).")
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    key_note.add_css_class("note");
-    keys_page.append(&key_note);
+
     let keys_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
@@ -1333,9 +1338,7 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     }
     {
         let dialog = dialog.clone();
-        let exa_entry = exa_entry.clone();
         let tool_checks = tool_checks.clone();
-        let key_rows = key_rows.clone();
         let cloud_check = cloud_check.clone();
         let provider_combo = provider_combo.clone();
         let model_combo = model_combo.clone();
@@ -1343,36 +1346,7 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         let pin_check = pin_check.clone();
         let allow_all_check = allow_all_check.clone();
         save_button.connect_clicked(move |_| {
-            let pending_keys: Vec<(String, String)> = key_rows
-                .iter()
-                .filter_map(|(provider_id, entry)| {
-                    let value = entry.text().trim().to_string();
-                    (!value.is_empty()).then_some((provider_id.clone(), value))
-                })
-                .collect();
-            if let Some((provider_id, _)) = pending_keys
-                .iter()
-                .find(|(_, key)| !cloud::is_valid_api_key(key))
-            {
-                form_error.set_label(&format!(
-                    "The API key for {provider_id} contains spaces/control characters or is too long."
-                ));
-                form_error.set_visible(true);
-                return;
-            }
-            let new_exa = exa_entry.text().trim().to_string();
-            if !new_exa.is_empty() && !cloud::is_valid_api_key(&new_exa) {
-                form_error.set_label(
-                    "The Exa API key contains spaces/control characters or is too long.",
-                );
-                form_error.set_visible(true);
-                return;
-            }
-
             let mut settings = load_settings();
-            if !new_exa.is_empty() {
-                settings.exa_api_key = new_exa;
-            }
             settings.keep_foreground = pin_check.is_active();
             settings.allow_all_commands = allow_all_check.is_active();
             settings.disabled_tools = tool_checks
@@ -1397,9 +1371,6 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
             };
             settings.cloud_ai.provider = provider;
             settings.cloud_ai.model = model;
-            for (provider_id, key) in pending_keys {
-                settings.cloud_ai.set_api_key(&provider_id, &key);
-            }
             save_settings(&settings);
             dialog.close();
         });
@@ -3713,7 +3684,7 @@ fn build_ui(app: &Application) -> ApplicationWindow {
 
     window.present();
     // Refresh models.dev metadata only after the overlay is on screen.
-    glib::timeout_add_local_once(Duration::from_millis(200), || {
+    glib::timeout_add_local_once(Duration::from_millis(800), || {
         cloud::spawn_refresh_if_stale();
     });
     position_overlay(&window);

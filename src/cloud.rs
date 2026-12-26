@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 /// Refresh the cached models.dev catalog at most once per day.
-pub const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Short network timeout for the background models.dev refresh.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
