@@ -36,6 +36,135 @@ use x11rb::protocol::xproto::{
 
 
 
+
+/// Optional runtime binding to gtk4-layer-shell. Loaded with dlopen so builds
+/// do not require the library (and the GTK3 libgtk-layer-shell package is not
+/// ABI-compatible with GTK4). When available on a Wayland session, the main
+/// overlay becomes a full-output layer-shell surface, giving native Wayland
+/// input and correct placement without XWayland.
+mod layer_shell {
+    use gtk4 as gtk;
+    use gtk::glib::translate::ToGlibPtr;
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_NOW: c_int = 2;
+    const LAYER_OVERLAY: c_int = 3;
+    const EDGE_LEFT: c_int = 0;
+    const EDGE_RIGHT: c_int = 1;
+    const EDGE_TOP: c_int = 2;
+    const EDGE_BOTTOM: c_int = 3;
+    const KEYBOARD_EXCLUSIVE: c_int = 1;
+
+    struct Api {
+        is_supported: unsafe extern "C" fn() -> c_int,
+        init_for_window: unsafe extern "C" fn(*mut c_void),
+        set_namespace: unsafe extern "C" fn(*mut c_void, *const c_char),
+        set_layer: unsafe extern "C" fn(*mut c_void, c_int),
+        set_anchor: unsafe extern "C" fn(*mut c_void, c_int, c_int),
+        set_margin: unsafe extern "C" fn(*mut c_void, c_int, c_int),
+        set_exclusive_zone: unsafe extern "C" fn(*mut c_void, c_int),
+        set_keyboard_mode: unsafe extern "C" fn(*mut c_void, c_int),
+    }
+
+    unsafe fn lookup<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = dlsym(handle, name.as_ptr() as *const c_char);
+        if ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&ptr))
+        }
+    }
+
+    unsafe fn load() -> Option<Api> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            candidates.push(home.join(".local/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0"));
+            candidates.push(home.join(".local/lib/libgtk4-layer-shell.so.0"));
+            candidates.push(home.join(".local/lib/libgtk4-layer-shell.so"));
+        }
+        candidates.push(PathBuf::from("libgtk4-layer-shell.so.0"));
+        candidates.push(PathBuf::from("libgtk4-layer-shell.so"));
+        let mut handle = std::ptr::null_mut();
+        for candidate in candidates {
+            let Ok(path) = CString::new(candidate.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            handle = dlopen(path.as_ptr(), RTLD_NOW);
+            if !handle.is_null() {
+                break;
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        Some(Api {
+            is_supported: lookup(handle, b"gtk_layer_is_supported\0")?,
+            init_for_window: lookup(handle, b"gtk_layer_init_for_window\0")?,
+            set_namespace: lookup(handle, b"gtk_layer_set_namespace\0")?,
+            set_layer: lookup(handle, b"gtk_layer_set_layer\0")?,
+            set_anchor: lookup(handle, b"gtk_layer_set_anchor\0")?,
+            set_margin: lookup(handle, b"gtk_layer_set_margin\0")?,
+            set_exclusive_zone: lookup(handle, b"gtk_layer_set_exclusive_zone\0")?,
+            set_keyboard_mode: lookup(handle, b"gtk_layer_set_keyboard_mode\0")?,
+        })
+    }
+
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe { load() }).as_ref()
+    }
+
+    /// Configure `window` as a full-output overlay layer surface. Must be
+    /// called before the window is realized/presented. Returns true only when
+    /// the compositor supports wlr-layer-shell and configuration succeeded.
+    pub fn configure_overlay(window: &gtk::Window) -> bool {
+        // Only native Wayland sessions can use wlr-layer-shell. GNOME Shell
+        // does not implement the protocol, so skip the probe there (the C
+        // library otherwise prints a misleading stderr notice).
+        if std::env::var_os("WAYLAND_DISPLAY").is_none()
+            || std::env::var("GDK_BACKEND").map(|v| v == "x11").unwrap_or(false)
+        {
+            return false;
+        }
+        if std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_ascii_uppercase().contains("GNOME"))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let Some(api) = api() else {
+            return false;
+        };
+        if unsafe { (api.is_supported)() } == 0 {
+            return false;
+        }
+        let raw_gtk: *mut gtk::ffi::GtkWindow = window.to_glib_none().0;
+        let raw = raw_gtk as *mut c_void;
+        let namespace = b"lfm3-overlay\0";
+        unsafe {
+            (api.init_for_window)(raw);
+            (api.set_namespace)(raw, namespace.as_ptr() as *const c_char);
+            (api.set_layer)(raw, LAYER_OVERLAY);
+            for edge in [EDGE_LEFT, EDGE_RIGHT, EDGE_TOP, EDGE_BOTTOM] {
+                (api.set_anchor)(raw, edge, 1);
+                (api.set_margin)(raw, edge, 0);
+            }
+            (api.set_exclusive_zone)(raw, -1);
+            (api.set_keyboard_mode)(raw, KEYBOARD_EXCLUSIVE);
+        }
+        true
+    }
+}
+
 const APP_ID: &str = "io.github.lfm3ask.Lfm3Ask";
 /// Number of currently open modal dialogs (so focus loss to our own dialog
 /// does not close the overlay).
@@ -521,9 +650,9 @@ fn show_confirm_dialog(parent: &ApplicationWindow, request: backend::ToolConfirm
 
 const CLOUD_MODEL_DEFAULT_ID: &str = "__default__";
 
-/// Provider ids shown in the API Keys tab: the user's saved/configured
-/// providers first, then the built-in Kimi/OpenCode entries useful before any
-/// key exists. The full models.dev catalog is available through Add provider.
+/// Provider ids shown in the API Keys tab and Cloud AI dropdown: only the
+/// user's saved/selected providers. Nothing is pre-filled; the full models.dev
+/// catalog is available through Add provider.
 fn cloud_key_provider_ids(cfg: &config::CloudConfig, catalog: &cloud::Catalog) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let selected = cfg.provider.trim();
@@ -533,11 +662,6 @@ fn cloud_key_provider_ids(cfg: &config::CloudConfig, catalog: &cloud::Catalog) -
     for id in cfg.api_keys.keys() {
         if !id.eq_ignore_ascii_case("auto") && !ids.iter().any(|known| known == id) {
             ids.push(id.clone());
-        }
-    }
-    for id in cloud::BUILTIN_PROVIDER_IDS {
-        if !ids.iter().any(|known| known == id) {
-            ids.push((*id).to_string());
         }
     }
     // Drop unknown ids without catalog metadata (except explicitly keyed ones).
@@ -556,8 +680,8 @@ fn cloud_provider_label(provider_id: &str, catalog: &cloud::Catalog) -> String {
     }
 }
 
-/// Provider dropdown for the Cloud AI tab. Auto + every models.dev provider,
-/// ordered with active/keyed providers first, then alphabetical.
+/// Provider dropdown for the Cloud AI tab: Auto plus only the user's
+/// configured/keyed providers (add more through Providers & Keys).
 fn populate_cloud_providers(
     combo: &ComboBoxText,
     cfg: &config::CloudConfig,
@@ -2593,6 +2717,13 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         .default_width(win_w)
         .default_height(win_h)
         .build();
+    let layer_shell_active = {
+        let window_ref: &gtk::Window = window.upcast_ref();
+        layer_shell::configure_overlay(window_ref)
+    };
+    if std::env::var_os("LFM3_DEBUG_POS").is_some() {
+        eprintln!("position: layer-shell active={layer_shell_active}");
+    }
     window.add_css_class("lfm-root");
     let startup_settings = load_settings();
     let pinned = Rc::new(Cell::new(startup_settings.keep_foreground));
@@ -4693,6 +4824,17 @@ mod tests {
             conversation_ids_newest_first(&events),
             vec!["c".to_string(), "a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn cloud_provider_list_starts_empty_until_user_adds_one() {
+        let cfg = config::CloudConfig::default();
+        let catalog = cloud::Catalog::default();
+        assert!(cloud_key_provider_ids(&cfg, &catalog).is_empty());
+        let mut cfg = cfg;
+        cfg.set_api_key("openrouter", "sk-or-test-1234567890");
+        let ids = cloud_key_provider_ids(&cfg, &catalog);
+        assert_eq!(ids, vec!["openrouter".to_string()]);
     }
 
     #[test]
