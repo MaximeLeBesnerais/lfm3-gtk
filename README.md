@@ -63,7 +63,9 @@ history, actions and settings.
   - `Ctrl+M` — open the **companion app** on the history/actions view and close
     the overlay.
   - Type **`/settings`** in the input bar and press Enter — open the Settings
-    dialog to set the Exa API key and enable/disable tools (see Settings).
+    dialog to set API keys (Exa, and optional cloud AI providers such as
+    Kimi/Moonshot and OpenCode Zen), choose a cloud provider/model, and
+    enable/disable tools (see Settings).
   - `Esc` — close.
 - Desktop entry for the overlay has `NoDisplay=true` (not in the app grid);
   bind a shortcut (e.g. `Super+Space`) to `/usr/local/bin/lfm3-gtk`. The
@@ -95,7 +97,10 @@ history, actions and settings.
   `events.jsonl` (history + actions), `notes.md` (from `save_note`), and
   `searches/*.html`/`.json` (from `web_search`).
 - Settings/config live in `$XDG_CONFIG_HOME/lfm3-gtk/config.json` (default
-  `~/.config/lfm3-gtk/config.json`, chmod 600 when it holds the Exa key).
+  `~/.config/lfm3-gtk/config.json`, chmod 600 whenever it holds an API key).
+  The models.dev provider/model catalog is cached at
+  `$XDG_CACHE_HOME/lfm3/models.dev.json` (default
+  `~/.cache/lfm3/models.dev.json`).
 
 ## Markdown + commands
 
@@ -257,11 +262,46 @@ Type `/settings` in the input bar (Apps or AI mode) and press Enter:
 - **Exa API key** — masked entry, saved as `exa_api_key` in
   `~/.config/lfm3-gtk/config.json` (blank clears it; the `EXA_API_KEY`
   environment variable takes precedence if set).
+- **Cloud AI (optional)** — off by default; the local LFM3 model at
+  `127.0.0.1:9931` remains the default and automatic offline fallback.
+  - Toggle **Use cloud AI when online…** to route chats to a cloud provider
+    only when the internet is reachable and a key is available. Offline, with
+    no key, with cloud AI disabled, or on a cloud connectivity/rate-limit/5xx
+    failure, requests fall back to the local model automatically.
+  - **Provider** selection: `Auto` (first provider with a saved key, order:
+    Kimi/Moonshot AI `moonshotai` → Kimi China `moonshotai-cn` → OpenCode Zen
+    `opencode` → other saved providers), or pick a provider explicitly.
+  - **Model** selection: `Default` (recommended model from models.dev) or a
+    specific model from the provider's list. Provider/model changes apply to
+    the next question. Verified base URLs and models from
+    `https://models.dev/api.json`:
+    - `moonshotai` — `https://api.moonshot.ai/v1` (and `moonshotai-cn` —
+      `https://api.moonshot.cn/v1`), e.g. `kimi-k3.1-pro`, `kimi-k2.7-code`,
+      `kimi-k2.6`.
+    - `opencode` — `https://opencode.ai/inference/openai/v1`, e.g.
+      `kimi-k3.1-pro`, `kimi-k3.1-pro-fast`, `kimi-k2.6`.
+  - **Cloud API keys** — one masked row per provider with `Saved: sk-…1234
+    (N chars)` or `Not saved`; paste a new key to replace it (blank keeps the
+    current key), or click **Clear** to delete it. A generic **Add key for
+    another models.dev provider** row accepts any provider id present in
+    models.dev; reopen `/settings` afterwards to select it and its models.
+    Keys are saved under `cloud_ai.api_keys` keyed by provider id in
+    `~/.config/lfm3-gtk/config.json` (mode 0600), are never displayed in full
+    or logged, and are masked in config debug output. Standard environment
+    variables (`MOONSHOT_API_KEY`, `OPENCODE_API_KEY`, or the provider's
+    `env` name from models.dev) are used as fallbacks when no saved key exists;
+    a saved key wins.
+  - **Catalog refresh** — `models.dev/api.json` is fetched in a background
+    thread with a short timeout (8 s total / 4 s connect) on startup and when
+    `/settings` opens if the cache is missing or older than 24 h, written
+    atomically to `~/.cache/lfm3/models.dev.json`. If the network/cache is
+    unavailable, a bundled list for Kimi/Moonshot and OpenCode Zen is used;
+    the GTK main thread never waits on the network.
 - **Tools** — checkbox per built-in tool. Unchecked tools are removed from the
   tool list sent to the model, refused by `run_tool`, and listed as disabled in
   the system prompt. Changes apply to the next question.
 - **Cancel / Save** (Esc closes; the config is written atomically, directory
-  0700 / file 0600 when a key is present).
+  0700 / file 0600 when any key is present).
 
 `~/.config/lfm3-gtk/config.json` (default location, XDG-aware) holds all
 personal settings:
@@ -271,6 +311,15 @@ personal settings:
   "keep_foreground": false,
   "allow_all_commands": false,
   "exa_api_key": "exa-...",
+  "cloud_ai": {
+    "enabled": true,
+    "provider": "opencode",
+    "model": "kimi-k3.1-pro",
+    "api_keys": {
+      "moonshotai": "sk-...",
+      "opencode": "sk-..."
+    }
+  },
   "disabled_tools": ["run_terminal"],
   "profiles": {
     "creative": { "temperature": 0.8 }
@@ -279,9 +328,13 @@ personal settings:
 ```
 
 `keep_foreground` and `allow_all_commands` are toggled by `Ctrl+P`,
-`Ctrl+Shift+A`, or the companion checkboxes; `/settings` edits the Exa key and
-disabled tools. Environment variables are never required except the optional
-`EXA_API_KEY` override.
+`Ctrl+Shift+A`, or the companion checkboxes; `/settings` edits API keys,
+cloud provider/model and disabled tools. Environment variables are optional
+(`EXA_API_KEY`, `MOONSHOT_API_KEY`, `OPENCODE_API_KEY`). The cloud route uses
+standard OpenAI-compatible `/chat/completions` requests (`Authorization:
+Bearer …`, `stream: false`) with the same 16 tool definitions; tool-call
+arguments and reasoning fields are normalized so tool calls, web search and
+overlay actions keep working with cloud responses.
 
 ## Build / install
 
@@ -398,8 +451,9 @@ Backend: a local `llama-server` (llama.cpp with Vulkan/CUDA) serving LFM3 on
 `User=`/`Group=` and model paths for your machine. The model files are not
 included; provision them with `packaging/download-models.py` (or point the
 unit at your local GGUF(s)). XWayland (`DISPLAY=:0`) is
-needed for overlay positioning; network is used for weather and Exa web search;
-`crontab` is used by the cron tools.
+needed for overlay positioning; network is used for weather, Exa web search,
+the optional background models.dev catalog refresh, and optional cloud AI
+when configured; `crontab` is used by the cron tools.
 
 ## CLI mode
 

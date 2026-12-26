@@ -320,9 +320,24 @@ pub type ProgressFn = Arc<dyn Fn(String) + Send + Sync>;
 struct AssistantTurn {
     content: String,
     tool_calls: Vec<Value>,
+    reasoning_content: Option<String>,
     finish_reason: String,
     predicted_n: f64,
     predicted_ms: f64,
+}
+
+struct CompletionFailure {
+    message: String,
+    fallback_to_local: bool,
+}
+
+impl CompletionFailure {
+    fn fatal(message: String) -> Self {
+        Self {
+            message,
+            fallback_to_local: false,
+        }
+    }
 }
 
 /// Per-turn output budget: final answers use the profile's answer budget;
@@ -384,25 +399,104 @@ fn strip_tool_markup(text: &str) -> String {
     strip_think_blocks(&out.replace("<think>", "").replace("</think>", ""))
 }
 
-/// POST a chat completion request to the local llama-server.
-fn chat_completion(
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|value| !value.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.to_string(),
+    }
+}
+
+fn extract_message_content(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.as_str()
+                    .or_else(|| part.get("text").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// OpenAI-compatible providers normally send `function.arguments` as a JSON
+/// string, but some cloud gateways return an object. Normalize to a string so
+/// the tool loop never loses arguments or panics.
+fn normalize_tool_calls(raw: &[Value]) -> Vec<Value> {
+    let mut calls = raw.to_vec();
+    for call in &mut calls {
+        let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let arguments = match function.get("arguments") {
+            Some(Value::String(_)) | Some(Value::Null) | None => continue,
+            Some(other) => other.to_string(),
+        };
+        function.insert("arguments".to_string(), Value::String(arguments));
+    }
+    calls
+}
+
+/// POST one chat completions request. Local requests keep the original
+/// llama.cpp request shape; cloud requests use the OpenAI-compatible shape
+/// with Bearer auth and no llama.cpp-only fields.
+fn post_completion(
     messages: &[Value],
     with_tools: bool,
     profile: &Profile,
-) -> Result<AssistantTurn, String> {
+    route: &crate::cloud::ChatRoute,
+) -> Result<AssistantTurn, CompletionFailure> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(180))
         .build();
     let max_tokens = response_token_budget(with_tools, messages, profile);
-    let mut body = json!({
-        "model": profile.model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": profile.temperature,
-        "top_k": 50,
-        "repeat_penalty": 1.1,
-        "chat_template_kwargs": { "enable_thinking": profile.thinking }
-    });
+    let (endpoint, mut body, auth_key, local_url, label, bad_label) = match route {
+        crate::cloud::ChatRoute::Local { base_url, model } => {
+            let body = json!({
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": profile.temperature,
+                "top_k": 50,
+                "repeat_penalty": 1.1,
+                "chat_template_kwargs": { "enable_thinking": profile.thinking }
+            });
+            let base = base_url.trim().trim_end_matches('/');
+            (
+                format!("{base}/v1/chat/completions"),
+                body,
+                None,
+                Some(base_url.clone()),
+                "LFM3 service".to_string(),
+                "LFM3".to_string(),
+            )
+        }
+        crate::cloud::ChatRoute::Cloud {
+            provider_name,
+            base_url,
+            model,
+            api_key,
+            ..
+        } => {
+            let body = json!({
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": profile.temperature,
+                "stream": false
+            });
+            (
+                crate::cloud::chat_completions_url(base_url),
+                body,
+                Some(api_key.clone()),
+                None,
+                format!("Cloud AI ({provider_name})"),
+                format!("Cloud AI ({provider_name})"),
+            )
+        }
+    };
     if with_tools {
         let defs = tool_definitions();
         if !defs.as_array().map(|arr| arr.is_empty()).unwrap_or(true) {
@@ -411,43 +505,67 @@ fn chat_completion(
         }
     }
 
-    let endpoint = format!("{}/v1/chat/completions", profile.url);
-    let response = match agent
+    let mut request = agent
         .post(&endpoint)
-        .set("Content-Type", "application/json")
-        .send_json(body)
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, resp)) => {
-            let text = resp.into_string().unwrap_or_default();
-            let snippet: String = text.chars().take(200).collect();
-            return Err(format!("LFM3 service returned HTTP {code}. {snippet}"));
+        .set("Content-Type", "application/json");
+    if let Some(key) = auth_key.as_deref() {
+        request = request
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("User-Agent", &format!("lfm3-gtk/{}", env!("CARGO_PKG_VERSION")));
+    }
+    let response = match request.send_json(body) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => {
+            let text = response.into_string().unwrap_or_default();
+            let snippet: String = redact_secret(&text, auth_key.as_deref())
+                .chars()
+                .take(200)
+                .collect();
+            return Err(CompletionFailure {
+                message: format!("{label} returned HTTP {code}. {snippet}"),
+                // Auth/model errors should be shown to the user rather than
+                // silently hidden; rate limits/outages degrade to local.
+                fallback_to_local: route.is_cloud() && (code == 429 || code >= 500),
+            });
         }
-        Err(e) => {
-            return Err(format!(
-                "LFM3 service is not reachable at {} ({e}).\nStart it with: sudo systemctl start lfm3",
-                profile.url
-            ));
+        Err(error) => {
+            let error_text = redact_secret(&error.to_string(), auth_key.as_deref());
+            let message = match &local_url {
+                Some(url) => format!(
+                    "LFM3 service is not reachable at {url} ({error_text}).\nStart it with: sudo systemctl start lfm3"
+                ),
+                None => format!("{label} is not reachable ({error_text})."),
+            };
+            return Err(CompletionFailure {
+                message,
+                fallback_to_local: route.is_cloud(),
+            });
         }
     };
 
-    let value: Value = response
-        .into_json()
-        .map_err(|e| format!("Bad response from LFM3: {e}"))?;
+    let value: Value = response.into_json().map_err(|error| CompletionFailure {
+        message: format!("Bad response from {bad_label}: {error}"),
+        fallback_to_local: route.is_cloud(),
+    })?;
     let message = value
         .pointer("/choices/0/message")
-        .ok_or_else(|| "Bad response from LFM3: missing message.".to_string())?;
-    let content = strip_tool_markup(
+        .ok_or_else(|| CompletionFailure {
+            message: format!("Bad response from {bad_label}: missing message."),
+            fallback_to_local: route.is_cloud(),
+        })?;
+    let content = strip_tool_markup(&extract_message_content(message));
+    let tool_calls = normalize_tool_calls(
         message
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
     );
-    let tool_calls = message
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let reasoning_content = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
     let finish_reason = value
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
@@ -464,25 +582,81 @@ fn chat_completion(
         .unwrap_or(0.0);
 
     if content.is_empty() && tool_calls.is_empty() {
-        let reasoning = message
-            .get("reasoning_content")
-            .and_then(Value::as_str)
+        let reasoning = reasoning_content
+            .as_deref()
+            .or_else(|| message.get("reasoning").and_then(Value::as_str))
             .unwrap_or("");
         if !reasoning.is_empty() {
-            return Err(
+            return Err(CompletionFailure::fatal(
                 "The model only produced reasoning and no final answer. Try rephrasing the question."
                     .to_string(),
-            );
+            ));
         }
-        return Err("The model returned an empty answer.".to_string());
+        return Err(CompletionFailure::fatal(
+            "The model returned an empty answer.".to_string(),
+        ));
     }
     Ok(AssistantTurn {
         content,
         tool_calls,
+        reasoning_content,
         finish_reason,
         predicted_n,
         predicted_ms,
     })
+}
+
+/// POST a chat completion request to the active route. If a cloud request
+/// fails for connectivity/rate-limit/5xx reasons, switch to the local
+/// llama-server for this and later rounds instead of failing the question.
+fn chat_completion(
+    messages: &[Value],
+    with_tools: bool,
+    profile: &Profile,
+    route: &mut crate::cloud::ChatRoute,
+) -> Result<AssistantTurn, String> {
+    match post_completion(messages, with_tools, profile, route) {
+        Ok(turn) => Ok(turn),
+        Err(failure) if route.is_cloud() && failure.fallback_to_local => {
+            let cloud_error = failure.message;
+            let local_route = crate::cloud::ChatRoute::local(profile.url.clone(), profile.model.clone());
+            match post_completion(messages, with_tools, profile, &local_route) {
+                Ok(turn) => {
+                    *route = local_route;
+                    Ok(turn)
+                }
+                Err(local_failure) => Err(format!(
+                    "{cloud_error} Local fallback failed: {}",
+                    local_failure.message
+                )),
+            }
+        }
+        Err(failure) => Err(failure.message),
+    }
+}
+
+/// Assistant tool-call message for the next round. Kimi/OpenCode reasoning
+/// models expect `reasoning_content` echoed alongside tool calls; local
+/// llama-server requests keep the original message shape.
+fn assistant_tool_message(
+    route: &crate::cloud::ChatRoute,
+    turn: &AssistantTurn,
+) -> Value {
+    let mut message = json!({
+        "role": "assistant",
+        "content": turn.content,
+        "tool_calls": turn.tool_calls
+    });
+    if route.echoes_reasoning() {
+        if let Some(reasoning) = turn
+            .reasoning_content
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            message["reasoning_content"] = json!(reasoning);
+        }
+    }
+    message
 }
 
 // ---------------------------------------------------------------------------
@@ -3700,6 +3874,11 @@ fn ask_inner(
     }
     let kind = explicit_kind.unwrap_or_else(|| select_profile_kind(question));
     let profile = build_profile(kind);
+    let app_config = crate::config::load();
+    // Local by default; cloud only when enabled + online + keyed. The route
+    // stays fixed for the whole question unless a cloud failure falls back.
+    let mut route =
+        crate::cloud::current_route(&app_config, &profile.url, &profile.model);
 
     let mut base_messages: Vec<Value> = Vec::new();
     let system_content = system_prompt_for(&profile, auto_approve);
@@ -3739,7 +3918,7 @@ fn ask_inner(
         } else {
             notify("LFM is writing the answer");
         }
-        let turn = match chat_completion(&messages, use_tools, &profile) {
+        let turn = match chat_completion(&messages, use_tools, &profile, &mut route) {
             Ok(turn) => turn,
             Err(err) if !use_tools => {
                 // The model sometimes answers a no-tools turn with raw tool-call
@@ -3749,7 +3928,7 @@ fn ask_inner(
                     "role": "user",
                     "content": "Reply to the user now in plain text using what you already know. Do not output tool call markup."
                 }));
-                match chat_completion(&retry_messages, false, &profile) {
+                match chat_completion(&retry_messages, false, &profile, &mut route) {
                     Ok(turn) => turn,
                     Err(_) => return Err(err),
                 }
@@ -3761,11 +3940,7 @@ fn ask_inner(
         if !turn.tool_calls.is_empty() && use_tools && turn.finish_reason == "length" {
             // The tool call was cut off by the output token limit. Never run a
             // truncated command/heredoc; tell the model to retry in smaller chunks.
-            messages.push(json!({
-                "role": "assistant",
-                "content": turn.content,
-                "tool_calls": turn.tool_calls
-            }));
+            messages.push(assistant_tool_message(&route, &turn));
             notify("LFM is splitting the work into smaller chunks");
             for call in &turn.tool_calls {
                 let id = call.get("id").and_then(Value::as_str).unwrap_or("");
@@ -3791,11 +3966,7 @@ fn ask_inner(
             first_answer = Some(text);
             break;
         }
-        messages.push(json!({
-            "role": "assistant",
-            "content": turn.content,
-            "tool_calls": turn.tool_calls
-        }));
+        messages.push(assistant_tool_message(&route, &turn));
         for call in &turn.tool_calls {
             let id = call.get("id").and_then(Value::as_str).unwrap_or("");
             let name = call
@@ -4243,6 +4414,237 @@ mod tests {
         let creative = default_profile(ProfileKind::Creative);
         assert!(!creative.thinking && creative.temperature > 0.5);
         assert!(system_prompt_for(&creative, false).contains("PROFILE — creative"));
+    }
+
+    #[test]
+    fn cloud_response_helpers_normalize_tool_calls_and_reasoning() {
+        let message = json!({
+            "role": "assistant",
+            "content": null,
+            "reasoning_content": "thinking...",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "calculate",
+                    "arguments": {"expression": "2+2"}
+                }
+            }]
+        });
+        assert_eq!(extract_message_content(&message), "");
+        let calls = normalize_tool_calls(message["tool_calls"].as_array().unwrap());
+        assert_eq!(
+            calls[0]["function"]["arguments"].as_str(),
+            Some("{\"expression\":\"2+2\"}")
+        );
+        // String arguments pass through unchanged.
+        let string_calls = json!([{
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "calculate", "arguments": "{\"expression\":\"3+3\"}"}
+        }]);
+        let normalized = normalize_tool_calls(string_calls.as_array().unwrap());
+        assert_eq!(
+            normalized[0]["function"]["arguments"].as_str(),
+            Some("{\"expression\":\"3+3\"}")
+        );
+        // Content arrays (some cloud gateways) are flattened safely.
+        let parts = json!({"content": [
+            {"type": "text", "text": "a"},
+            "b",
+            {"type": "image", "url": "https://example.com/x.png"}
+        ]});
+        assert_eq!(extract_message_content(&parts), "ab");
+
+        let turn = AssistantTurn {
+            content: String::new(),
+            tool_calls: calls,
+            reasoning_content: Some("thinking...".to_string()),
+            finish_reason: "tool_calls".to_string(),
+            predicted_n: 0.0,
+            predicted_ms: 0.0,
+        };
+        let cloud_route = crate::cloud::ChatRoute::Cloud {
+            provider_id: "moonshotai".to_string(),
+            provider_name: "Kimi".to_string(),
+            base_url: "https://api.moonshot.ai/v1".to_string(),
+            model: "kimi-k3.1-pro".to_string(),
+            api_key: "sk-test-redaction-123456".to_string(),
+        };
+        let cloud_msg = assistant_tool_message(&cloud_route, &turn);
+        assert_eq!(cloud_msg["reasoning_content"], "thinking...");
+        let local_route = crate::cloud::ChatRoute::local("http://127.0.0.1:9931", "lfm3-1.7b");
+        let local_msg = assistant_tool_message(&local_route, &turn);
+        assert!(local_msg.get("reasoning_content").is_none());
+        assert_eq!(
+            redact_secret("provider said sk-test-redaction-123456", Some("sk-test-redaction-123456")),
+            "provider said [redacted]"
+        );
+        assert!(!format!("{cloud_route:?}").contains("sk-test-redaction-123456"));
+    }
+
+    fn spawn_mock_server(
+        response_body: String,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                request.extend_from_slice(&buf[..n]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            String::from_utf8_lossy(&request).to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn cloud_request_roundtrip_handles_tool_calls_without_panicking() {
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "plan the calculation",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "calculate",
+                            "arguments": {"expression": "2+2"}
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string();
+        let (base, handle) = spawn_mock_server(response);
+        let mut route = crate::cloud::ChatRoute::Cloud {
+            provider_id: "opencode".to_string(),
+            provider_name: "OpenCode".to_string(),
+            base_url: format!("{base}/v1"),
+            model: "kimi-k3.1-pro".to_string(),
+            api_key: "sk-test-mock-key-1234567890".to_string(),
+        };
+        let profile = default_profile(ProfileKind::Quick);
+        let turn = chat_completion(
+            &[json!({"role": "user", "content": "what is 2+2?"})],
+            true,
+            &profile,
+            &mut route,
+        )
+        .expect("cloud completion");
+
+        let request = handle.join().expect("mock server thread");
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.starts_with("post /v1/chat/completions "), "{request}");
+        assert!(
+            lower.contains("authorization: bearer sk-test-mock-key-1234567890"),
+            "{request}"
+        );
+        let body_text = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: Value = serde_json::from_str(body_text).expect("request JSON");
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["stream"], false);
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert_eq!(
+            body["tools"].as_array().map(|tools| tools.len()),
+            Some(16)
+        );
+
+        assert_eq!(turn.content, "");
+        assert_eq!(turn.finish_reason, "tool_calls");
+        assert_eq!(
+            turn.tool_calls[0]["function"]["arguments"].as_str(),
+            Some("{\"expression\":\"2+2\"}")
+        );
+        assert_eq!(
+            turn.reasoning_content.as_deref(),
+            Some("plan the calculation")
+        );
+        assert!(route.is_cloud());
+        // The echoed tool-call message preserves Kimi/OpenCode reasoning.
+        let next = assistant_tool_message(&route, &turn);
+        assert_eq!(next["reasoning_content"], "plan the calculation");
+    }
+
+    #[test]
+    fn cloud_transport_failure_falls_back_to_local_automatically() {
+        let response = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "local fallback answer"},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let (base, handle) = spawn_mock_server(response);
+        // Reserve and release a port so the cloud endpoint refuses connections.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+        let dead_addr = dead.local_addr().expect("temp addr");
+        drop(dead);
+
+        let mut profile = default_profile(ProfileKind::Quick);
+        profile.url = base;
+        let mut route = crate::cloud::ChatRoute::Cloud {
+            provider_id: "moonshotai".to_string(),
+            provider_name: "Kimi / Moonshot AI".to_string(),
+            base_url: format!("http://{dead_addr}/v1"),
+            model: "kimi-k3.1-pro".to_string(),
+            api_key: "sk-test-mock-key-1234567890".to_string(),
+        };
+        let turn = chat_completion(
+            &[json!({"role": "user", "content": "hello"})],
+            false,
+            &profile,
+            &mut route,
+        )
+        .expect("local fallback completion");
+
+        let request = handle.join().expect("mock local server thread");
+        assert!(request.starts_with("POST /v1/chat/completions "), "{request}");
+        let body_text = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: Value = serde_json::from_str(body_text).expect("local request JSON");
+        // Fallback used the original llama-server request shape.
+        assert_eq!(body["top_k"], 50);
+        assert!(body.get("stream").is_none());
+        assert_eq!(turn.content, "local fallback answer");
+        assert!(!route.is_cloud());
     }
 
     #[test]
