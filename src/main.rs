@@ -343,23 +343,19 @@ window.lfm-root.solid-csd {
   border: 1.5px solid #ffb24d;
   box-shadow: 0 0 0 2px rgba(255, 178, 77, 0.22), 0 12px 34px rgba(0, 0, 0, 0.38);
 }
-.command-panel {
+.command-card {
   background-color: @theme_bg_color;
-  border: 1px solid rgba(255, 178, 77, 0.48);
-  border-radius: 12px;
-  padding: 7px 9px;
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.30);
+  border: 1px solid alpha(@theme_fg_color, 0.17);
+  border-radius: 16px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.38);
+  padding: 8px;
 }
-.command-title { font-size: 11px; opacity: 0.62; }
-.slash-suggestion {
-  font-size: 12px;
-  padding: 3px 8px;
-  border-radius: 8px;
-  background-color: alpha(@theme_fg_color, 0.07);
-  border: none;
-  box-shadow: none;
-}
-.slash-suggestion:hover { background-color: rgba(255, 178, 77, 0.25); }
+.command-list { background: transparent; }
+.command-list row { padding: 0; border-radius: 9px; }
+.command-list row:selected { background-color: alpha(@theme_selected_bg_color, 0.35); }
+.command-list row:hover { background-color: alpha(@theme_fg_color, 0.07); }
+.command-name { font-size: 13px; font-weight: 600; }
+.command-desc { font-size: 11px; opacity: 0.6; }
 .settings-sidebar {
   padding-right: 12px;
   border-right: 1px solid alpha(@theme_fg_color, 0.12);
@@ -2914,23 +2910,15 @@ fn build_ui(
     speed_label.add_css_class("speed");
     bar.append(&speed_label);
 
-    // Slash-command suggestion panel, shown directly below the input bar.
-    let command_panel = GtkBox::new(Orientation::Vertical, 6);
-    command_panel.add_css_class("command-panel");
-    let command_title = Label::builder()
-        .label("Slash commands — type to filter, Enter runs, Backspace exits")
-        .xalign(0.0)
+    // Slash-command list, shown directly below the input bar in command mode.
+    let command_panel = GtkBox::new(Orientation::Vertical, 0);
+    command_panel.add_css_class("command-card");
+    let command_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .activate_on_single_click(true)
         .build();
-    command_title.add_css_class("command-title");
-    command_panel.append(&command_title);
-    let command_flow = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .max_children_per_line(2)
-        .column_spacing(6)
-        .row_spacing(4)
-        .homogeneous(false)
-        .build();
-    command_panel.append(&command_flow);
+    command_list.add_css_class("command-list");
+    command_panel.append(&command_list);
     command_panel.set_visible(false);
 
     // Bar first (fixed at top), command suggestions and content cards below it.
@@ -3547,6 +3535,8 @@ fn build_ui(
     // --- Slash command mode ------------------------------------------
     let command_mode = Rc::new(Cell::new(false));
     let syncing_command_text = Rc::new(Cell::new(false));
+    let command_matches: Rc<RefCell<Vec<&'static SlashCommandSpec>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let exit_command_mode: Rc<dyn Fn()> = {
         let command_mode = command_mode.clone();
         let syncing = syncing_command_text.clone();
@@ -3657,7 +3647,7 @@ fn build_ui(
                         help_box.append(&line);
                     }
                     let extra = Label::builder()
-                        .label("Type / in an empty input bar to enter command mode. Backspace on an empty command exits; Esc also exits. Ctrl+P pin · Ctrl+Shift+A allow all · Ctrl+M companion · Up/Down history.")
+                        .label("Type / in an empty input bar to enter command mode. Type to filter, Up/Down choose, Enter runs; Backspace on an empty command or Esc exits. Ctrl+P pin · Ctrl+Shift+A allow all · Ctrl+M companion · Up/Down history in AI mode.")
                         .xalign(0.0)
                         .wrap(true)
                         .build();
@@ -3681,34 +3671,84 @@ fn build_ui(
         })
     };
     let update_command_suggestions: Rc<dyn Fn(&str)> = {
-        let command_flow = command_flow.clone();
-        let execute_command = execute_command.clone();
+        let command_list = command_list.clone();
+        let command_matches = command_matches.clone();
         Rc::new(move |prefix: &str| {
-            while let Some(child) = command_flow.first_child() {
-                command_flow.remove(&child);
+            while let Some(child) = command_list.first_child() {
+                command_list.remove(&child);
             }
             let matches = slash_command_matches(prefix);
             if matches.is_empty() {
+                command_matches.borrow_mut().clear();
+                let row = gtk::ListBoxRow::new();
+                row.set_selectable(false);
+                row.set_activatable(false);
                 let note = Label::builder()
                     .label("No matching command — Backspace to exit command mode")
                     .xalign(0.0)
+                    .wrap(true)
                     .build();
                 note.add_css_class("note");
-                command_flow.append(&note);
+                note.set_margin_top(6);
+                note.set_margin_bottom(6);
+                note.set_margin_start(8);
+                note.set_margin_end(8);
+                row.set_child(Some(&note));
+                command_list.append(&row);
                 return;
             }
-            for spec in matches {
-                let label = format!("/{}  ·  {}", spec.name, spec.description);
-                let button = Button::builder().label(&label).build();
-                button.add_css_class("slash-suggestion");
-                button.set_tooltip_text(Some(&format!("Run /{}", spec.name)));
-                let execute_command = execute_command.clone();
-                let name = spec.name;
-                button.connect_clicked(move |_| execute_command(name));
-                command_flow.append(&button);
+            let mut first_row = None;
+            for spec in matches.iter().copied() {
+                let row = gtk::ListBoxRow::new();
+                row.set_activatable(true);
+                row.set_selectable(true);
+                let content = GtkBox::new(Orientation::Horizontal, 10);
+                content.set_margin_top(5);
+                content.set_margin_bottom(5);
+                content.set_margin_start(8);
+                content.set_margin_end(8);
+                let name = Label::builder()
+                    .label(spec.name)
+                    .xalign(0.0)
+                    .width_chars(9)
+                    .build();
+                name.add_css_class("command-name");
+                let desc = Label::builder()
+                    .label(spec.description)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .build();
+                desc.add_css_class("command-desc");
+                content.append(&name);
+                content.append(&desc);
+                row.set_child(Some(&content));
+                command_list.append(&row);
+                if first_row.is_none() {
+                    first_row = Some(row);
+                }
+            }
+            *command_matches.borrow_mut() = matches;
+            if let Some(row) = first_row {
+                command_list.select_row(Some(&row));
             }
         })
     };
+    {
+        let command_list = command_list.clone();
+        let command_matches = command_matches.clone();
+        let execute_command = execute_command.clone();
+        command_list.connect_row_activated(move |_, row| {
+            let index = row.index();
+            if index < 0 {
+                return;
+            }
+            let selected = command_matches.borrow().get(index as usize).copied();
+            if let Some(spec) = selected {
+                execute_command(spec.name);
+            }
+        });
+    }
 
     // Typing in the entry: a leading '/' enters command mode (the slash is
     // hidden; Backspace on an empty command exits). Apps mode still filters.
@@ -3722,6 +3762,7 @@ fn build_ui(
         let apps_card = apps_card.clone();
         let results_card = results_card.clone();
         let command_panel = command_panel.clone();
+        let mode_button = mode_button.clone();
         let update_command_suggestions = update_command_suggestions.clone();
         entry.connect_changed(move |widget| {
             if syncing.get() {
@@ -3739,7 +3780,8 @@ fn build_ui(
                 widget.set_text(&rest);
                 widget.set_position(-1);
                 syncing.set(false);
-                widget.set_placeholder_text(Some("Type a slash command…"));
+                widget.set_placeholder_text(Some("Type a command…"));
+                mode_button.set_label("Commands");
                 update_command_suggestions(&rest);
                 return;
             }
@@ -3753,11 +3795,16 @@ fn build_ui(
         });
     }
 
-    // Clicking the mode pill toggles Apps <-> AI.
+    // Clicking the mode pill toggles Apps <-> AI (or leaves command mode first).
     {
         let toggle_mode = toggle_mode.clone();
         let entry = entry.clone();
+        let command_mode = command_mode.clone();
+        let exit_command_mode = exit_command_mode.clone();
         mode_button.connect_clicked(move |_| {
+            if command_mode.get() {
+                exit_command_mode();
+            }
             toggle_mode();
             entry.grab_focus();
         });
@@ -3781,6 +3828,8 @@ fn build_ui(
         let exit_command_mode = exit_command_mode.clone();
         let execute_command = execute_command.clone();
         let update_command_suggestions = update_command_suggestions.clone();
+        let command_list = command_list.clone();
+        let command_matches = command_matches.clone();
         entry_keys.connect_key_pressed(move |_, keyval, _, modifiers| {
             let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
@@ -3812,12 +3861,36 @@ fn build_ui(
                     toggle_mode();
                     return glib::Propagation::Stop;
                 }
+                let cmd_len = command_matches.borrow().len();
+                if matches!(keyval, gtk::gdk::Key::Down | gtk::gdk::Key::Up) && cmd_len > 0 {
+                    let current = command_list
+                        .selected_row()
+                        .map(|row| row.index().max(0) as usize)
+                        .unwrap_or(0);
+                    let next = if keyval == gtk::gdk::Key::Down {
+                        (current + 1) % cmd_len
+                    } else {
+                        (current + cmd_len - 1) % cmd_len
+                    };
+                    if let Some(row) = command_list.row_at_index(next as i32) {
+                        command_list.select_row(Some(&row));
+                    }
+                    return glib::Propagation::Stop;
+                }
                 if matches!(keyval, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
-                    let text = entry.text();
-                    if let Some(spec) = resolve_slash_command(&text) {
+                    let selected = command_list
+                        .selected_row()
+                        .map(|row| row.index().max(0) as usize)
+                        .and_then(|index| command_matches.borrow().get(index).copied());
+                    if let Some(spec) = selected {
                         execute_command(spec.name);
                     } else {
-                        update_command_suggestions(&text);
+                        let text = entry.text();
+                        if let Some(spec) = resolve_slash_command(&text) {
+                            execute_command(spec.name);
+                        } else {
+                            update_command_suggestions(&text);
+                        }
                     }
                     return glib::Propagation::Stop;
                 }
