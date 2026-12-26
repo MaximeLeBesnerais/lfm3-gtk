@@ -650,9 +650,9 @@ fn show_confirm_dialog(parent: &ApplicationWindow, request: backend::ToolConfirm
 
 const CLOUD_MODEL_DEFAULT_ID: &str = "__default__";
 
-/// Provider ids shown in the API Keys tab and Cloud AI dropdown: only the
-/// user's saved/selected providers. Nothing is pre-filled; the full models.dev
-/// catalog is available through Add provider.
+/// Provider ids shown on the merged Cloud AI page and its Default provider
+/// dropdown: only the user's saved/selected providers. Nothing is pre-filled;
+/// the full models.dev catalog is available through Add provider.
 fn cloud_key_provider_ids(cfg: &config::CloudConfig, catalog: &cloud::Catalog) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let selected = cfg.provider.trim();
@@ -680,8 +680,8 @@ fn cloud_provider_label(provider_id: &str, catalog: &cloud::Catalog) -> String {
     }
 }
 
-/// Provider dropdown for the Cloud AI tab: Auto plus only the user's
-/// configured/keyed providers (add more through Providers & Keys).
+/// Default-provider dropdown: Auto plus only the user's configured/keyed
+/// providers (add more through Add provider on the same page).
 fn populate_cloud_providers(
     combo: &ComboBoxText,
     cfg: &config::CloudConfig,
@@ -689,7 +689,7 @@ fn populate_cloud_providers(
     selected: &str,
 ) {
     combo.remove_all();
-    combo.append(Some("auto"), "Auto — first provider with a saved key");
+    combo.append(Some("auto"), "Auto — first available provider");
     let ordered: Vec<String> = cloud_key_provider_ids(cfg, catalog);
     for id in &ordered {
         let provider = catalog.get(id);
@@ -786,7 +786,6 @@ fn cloud_key_status_text(
 enum SettingsTab {
     General,
     CloudAi,
-    ApiKeys,
     Tools,
 }
 
@@ -795,7 +794,6 @@ impl SettingsTab {
         match self {
             SettingsTab::General => "general",
             SettingsTab::CloudAi => "cloud",
-            SettingsTab::ApiKeys => "keys",
             SettingsTab::Tools => "tools",
         }
     }
@@ -803,7 +801,6 @@ impl SettingsTab {
         match self {
             SettingsTab::General => "General",
             SettingsTab::CloudAi => "Cloud AI",
-            SettingsTab::ApiKeys => "API Keys",
             SettingsTab::Tools => "Tools",
         }
     }
@@ -1103,15 +1100,15 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         .build();
     stack.add_named(&general_scroll, Some(SettingsTab::General.name()));
 
-    // ----- Cloud AI tab -----
-    let cloud_page = GtkBox::new(Orientation::Vertical, 10);
+    // ----- Cloud AI & provider keys tab -----
+    let cloud_page = GtkBox::new(Orientation::Vertical, 12);
     cloud_page.add_css_class("settings-page");
     let cloud_title = Label::builder().label("Cloud AI").xalign(0.0).build();
     cloud_title.add_css_class("md-h2");
     cloud_page.append(&cloud_title);
 
     let cloud_intro = Label::builder()
-        .label("Use a cloud model when online. Offline, or if the provider fails, LFM3 quietly falls back to the local model.")
+        .label("Use a cloud model when online. Offline, or if the provider fails, LFM3 quietly falls back to the local model. Saved keys live only in config.json (chmod 600), are shown masked, and are never logged.")
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -1128,7 +1125,11 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     };
 
     let provider_row = GtkBox::new(Orientation::Horizontal, 10);
-    let provider_label = Label::builder().label("Provider").xalign(0.0).width_chars(10).build();
+    let provider_label = Label::builder()
+        .label("Default provider")
+        .xalign(0.0)
+        .width_chars(15)
+        .build();
     let provider_combo = ComboBoxText::new();
     provider_combo.set_hexpand(true);
     populate_cloud_providers(&provider_combo, &cfg.cloud_ai, &catalog.borrow(), &configured_provider);
@@ -1137,7 +1138,11 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     cloud_page.append(&provider_row);
 
     let model_row = GtkBox::new(Orientation::Horizontal, 10);
-    let model_label = Label::builder().label("Model").xalign(0.0).width_chars(10).build();
+    let model_label = Label::builder()
+        .label("Default model")
+        .xalign(0.0)
+        .width_chars(15)
+        .build();
     let model_combo = ComboBoxText::new();
     model_combo.set_hexpand(true);
     populate_cloud_models(&model_combo, &configured_provider, &catalog.borrow(), &cfg.cloud_ai.model);
@@ -1154,44 +1159,51 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         });
     }
 
-    let manage_hint = Label::builder()
-        .label("Add providers and manage API keys in the Providers & Keys tab.")
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    manage_hint.add_css_class("note");
-    cloud_page.append(&manage_hint);
+    // Refresh the "Default provider" list while preserving the current
+    // selection (or using `preferred` when supplied by add/save/clear actions).
+    let refresh_default_selector: Rc<dyn Fn(Option<String>)> = {
+        let provider_combo = provider_combo.clone();
+        let model_combo = model_combo.clone();
+        let catalog = catalog.clone();
+        Rc::new(move |preferred: Option<String>| {
+            let selected = preferred
+                .or_else(|| provider_combo.active_id().map(|id| id.to_string()))
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| "auto".to_string());
+            let settings = load_settings();
+            let catalog_borrow = catalog.borrow();
+            populate_cloud_providers(&provider_combo, &settings.cloud_ai, &catalog_borrow, &selected);
+            let actual = provider_combo
+                .active_id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "auto".to_string());
+            let model_selected = if actual == selected {
+                model_combo
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .filter(|id| id != CLOUD_MODEL_DEFAULT_ID)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            populate_cloud_models(&model_combo, &actual, &catalog_borrow, &model_selected);
+        })
+    };
 
-    let cloud_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vexpand(true)
-        .hexpand(true)
-        .child(&cloud_page)
-        .build();
-    stack.add_named(&cloud_scroll, Some(SettingsTab::CloudAi.name()));
+    let keys_title = Label::builder().label("Providers & API keys").xalign(0.0).build();
+    keys_title.add_css_class("md-h3");
+    cloud_page.append(&keys_title);
 
-    // ----- API Keys / Providers tab -----
-    let keys_page = GtkBox::new(Orientation::Vertical, 10);
-    keys_page.add_css_class("settings-page");
-    let keys_title = Label::builder().label("Providers & Keys").xalign(0.0).build();
-    keys_title.add_css_class("md-h2");
-    keys_page.append(&keys_title);
-
-    let keys_hint = Label::builder()
-        .label("Saved keys are stored only in config.json (chmod 600), shown masked, and never logged.")
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    keys_hint.add_css_class("note");
-    keys_page.append(&keys_hint);
-
-    // Rebuildable current-provider rows.
+    // Rebuildable provider cards (saved or selected providers only).
     let provider_rows_box = GtkBox::new(Orientation::Vertical, 8);
-    keys_page.append(&provider_rows_box);
+    cloud_page.append(&provider_rows_box);
+    let rebuild_provider_rows_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> =
+        Rc::new(RefCell::new(None));
     let rebuild_provider_rows: Rc<dyn Fn()> = {
         let provider_rows_box = provider_rows_box.clone();
         let catalog = catalog.clone();
+        let refresh_default_selector = refresh_default_selector.clone();
+        let rebuild_cell = rebuild_provider_rows_cell.clone();
         Rc::new(move || {
             while let Some(child) = provider_rows_box.first_child() {
                 provider_rows_box.remove(&child);
@@ -1205,10 +1217,18 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
                     .get(&provider_id)
                     .map(|p| p.env.clone())
                     .unwrap_or_default();
+                let is_default = !cfg_now.cloud_ai.provider.trim().is_empty()
+                    && !cfg_now.cloud_ai.provider.eq_ignore_ascii_case("auto")
+                    && cfg_now.cloud_ai.provider == provider_id;
                 let card = GtkBox::new(Orientation::Vertical, 5);
                 card.add_css_class("provider-card");
                 let top = GtkBox::new(Orientation::Horizontal, 8);
-                let name = Label::builder().label(provider_name).xalign(0.0).hexpand(true).build();
+                let shown_name = if is_default {
+                    format!("{provider_name}  ·  default")
+                } else {
+                    provider_name
+                };
+                let name = Label::builder().label(shown_name).xalign(0.0).hexpand(true).build();
                 let status = Label::builder()
                     .label(cloud_key_status_text(&cfg_now.cloud_ai, &provider_id, &env_names))
                     .xalign(1.0)
@@ -1238,7 +1258,8 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
                     let provider_id = provider_id.clone();
                     let entry = entry.clone();
                     let status = status.clone();
-                    let save_btn = save_btn.clone();
+                    let env_names = env_names.clone();
+                    let refresh_selector = refresh_default_selector.clone();
                     save_btn.connect_clicked(move |_| {
                         let key = entry.text().trim().to_string();
                         if !cloud::is_valid_api_key(&key) {
@@ -1249,7 +1270,8 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
                         settings.cloud_ai.set_api_key(&provider_id, &key);
                         save_settings(&settings);
                         entry.set_text("");
-                        status.set_label(&cloud_key_status_text(&settings.cloud_ai, &provider_id, &[]));
+                        status.set_label(&cloud_key_status_text(&settings.cloud_ai, &provider_id, &env_names));
+                        refresh_selector(Some(provider_id.clone()));
                     });
                 }
                 {
@@ -1257,33 +1279,63 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
                     let entry = entry.clone();
                     let status = status.clone();
                     let clear_btn_for_click = clear_btn.clone();
+                    let refresh_selector = refresh_default_selector.clone();
+                    let rebuild_cell = rebuild_cell.clone();
                     clear_btn.connect_clicked(move |_| {
                         let mut settings = load_settings();
+                        let was_default = settings.cloud_ai.provider == provider_id;
                         settings.cloud_ai.clear_api_key(&provider_id);
+                        if was_default {
+                            settings.cloud_ai.provider = "auto".to_string();
+                            settings.cloud_ai.model.clear();
+                        }
                         save_settings(&settings);
                         entry.set_text("");
                         status.set_label("Not saved");
                         clear_btn_for_click.set_sensitive(false);
+                        let rebuild = rebuild_cell.borrow().clone();
+                        if let Some(rebuild) = rebuild {
+                            rebuild();
+                        }
+                        refresh_selector(if was_default {
+                            Some("auto".to_string())
+                        } else {
+                            None
+                        });
                     });
                 }
             }
         })
     };
+    *rebuild_provider_rows_cell.borrow_mut() = Some(rebuild_provider_rows.clone());
     rebuild_provider_rows();
 
     let add_row = GtkBox::new(Orientation::Horizontal, 8);
     let add_provider_btn = Button::with_label("Add provider…");
     add_provider_btn.add_css_class("suggested-action");
     add_row.append(&add_provider_btn);
-    keys_page.append(&add_row);
+    cloud_page.append(&add_row);
     {
         let parent_window = dialog.clone();
         let catalog = catalog.clone();
         let rebuild_provider_rows = rebuild_provider_rows.clone();
+        let refresh_default_selector = refresh_default_selector.clone();
+        let cloud_check_for_add = cloud_check.clone();
         add_provider_btn.connect_clicked(move |_| {
+            let rebuild_provider_rows = rebuild_provider_rows.clone();
+            let refresh_default_selector = refresh_default_selector.clone();
+            let cloud_check_for_add = cloud_check_for_add.clone();
             show_add_provider_dialog(&parent_window, catalog.clone(), {
-                let rebuild_provider_rows = rebuild_provider_rows.clone();
-                Rc::new(move || rebuild_provider_rows())
+                Rc::new(move || {
+                    cloud_check_for_add.set_active(true);
+                    let provider_id = load_settings().cloud_ai.provider;
+                    refresh_default_selector(Some(if provider_id.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        provider_id
+                    }));
+                    rebuild_provider_rows();
+                })
             });
         });
     }
@@ -1319,7 +1371,7 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     exa_row.append(&exa_entry);
     exa_row.append(&exa_save_btn);
     exa_card.append(&exa_row);
-    keys_page.append(&exa_card);
+    cloud_page.append(&exa_card);
     {
         let exa_entry = exa_entry.clone();
         let exa_status_label = exa_status_label.clone();
@@ -1359,14 +1411,15 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         });
     }
 
-    let keys_scroll = ScrolledWindow::builder()
+    let cloud_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .vexpand(true)
         .hexpand(true)
-        .child(&keys_page)
+        .child(&cloud_page)
         .build();
-    stack.add_named(&keys_scroll, Some(SettingsTab::ApiKeys.name()));
+    stack.add_named(&cloud_scroll, Some(SettingsTab::CloudAi.name()));
+
 
     // ----- Tools tab -----
     let tools_page = GtkBox::new(Orientation::Vertical, 10);
@@ -1406,7 +1459,6 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     let tabs = [
         (SettingsTab::General, Button::with_label(SettingsTab::General.label())),
         (SettingsTab::CloudAi, Button::with_label(SettingsTab::CloudAi.label())),
-        (SettingsTab::ApiKeys, Button::with_label(SettingsTab::ApiKeys.label())),
         (SettingsTab::Tools, Button::with_label(SettingsTab::Tools.label())),
     ];
     for (_, button) in &tabs {
@@ -3512,7 +3564,7 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 }
                 "keys" => {
                     exit_command_mode();
-                    show_settings_dialog(&window, SettingsTab::ApiKeys);
+                    show_settings_dialog(&window, SettingsTab::CloudAi);
                 }
                 "cloud" => {
                     exit_command_mode();
@@ -4693,7 +4745,6 @@ mod tests {
     fn settings_tabs_have_stable_stack_names() {
         assert_eq!(SettingsTab::General.name(), "general");
         assert_eq!(SettingsTab::CloudAi.name(), "cloud");
-        assert_eq!(SettingsTab::ApiKeys.name(), "keys");
         assert_eq!(SettingsTab::Tools.name(), "tools");
     }
 
@@ -4932,7 +4983,7 @@ fn main() {
         println!(
             "Profiles (auto-selected): quick · detailed · deep (thinking on) · creative — prefix a question with /quick, /detailed, /deep or /creative to force one"
         );
-        println!("Slash commands: /settings (tabs: General, Cloud AI, API Keys, Tools), /keys, /cloud, /clear, /apps, /ai, /pin, /allow, /help, /quit");
+        println!("Slash commands: /settings (tabs: General, Cloud AI, Tools), /keys, /cloud, /clear, /apps, /ai, /pin, /allow, /help, /quit");
         return;
     }
 
