@@ -1,6 +1,6 @@
 [package]
 name = "lfm3-gtk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "GTK4 launcher overlay and local AI assistant for LFM3 (tools, web search, history, companion)"
 license = "MIT"
