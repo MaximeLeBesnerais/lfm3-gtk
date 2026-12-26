@@ -67,6 +67,18 @@ impl Catalog {
             .get(id)
             .or_else(|| self.providers.get(&id.to_ascii_lowercase()))
     }
+
+    /// All providers with at least one usable model, sorted by display name.
+    pub fn all_providers(&self) -> Vec<&ProviderInfo> {
+        let mut providers: Vec<&ProviderInfo> = self.providers.values().collect();
+        providers.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        providers
+    }
 }
 
 /// `/v1`-style base URL -> full chat completions URL.

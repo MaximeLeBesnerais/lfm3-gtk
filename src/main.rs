@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
     EventControllerFocus, EventControllerKey, GestureClick, Image, Label, Orientation, Overlay,
-    PolicyType, ScrolledWindow, Separator, UriLauncher, Window,
+    PolicyType, ScrolledWindow, SearchEntry, Separator, StackSwitcher, UriLauncher, Window,
 };
 #[allow(deprecated)] // GtkComboBoxText is deprecated in GTK 4.10 but still supported.
 use gtk::ComboBoxText;
@@ -32,6 +32,8 @@ use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, InputFocus,
     PropMode,
 };
+
+
 
 const APP_ID: &str = "io.github.lfm3ask.Lfm3Ask";
 /// Number of currently open modal dialogs (so focus loss to our own dialog
@@ -206,6 +208,43 @@ window.lfm-root.solid-csd {
   outline-width: 0;
   box-shadow: none;
 }
+.bar.command-mode {
+  border: 1.5px solid #ffb24d;
+  box-shadow: 0 0 0 2px rgba(255, 178, 77, 0.22), 0 12px 34px rgba(0, 0, 0, 0.38);
+}
+.command-panel {
+  background-color: @theme_bg_color;
+  border: 1px solid rgba(255, 178, 77, 0.48);
+  border-radius: 12px;
+  padding: 7px 9px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.30);
+}
+.command-title { font-size: 11px; opacity: 0.62; }
+.slash-suggestion {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background-color: alpha(@theme_fg_color, 0.07);
+  border: none;
+  box-shadow: none;
+}
+.slash-suggestion:hover { background-color: rgba(255, 178, 77, 0.25); }
+.settings-sidebar {
+  padding-right: 12px;
+  border-right: 1px solid alpha(@theme_fg_color, 0.12);
+}
+.settings-tab {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.settings-tab:hover { background-color: alpha(@theme_fg_color, 0.08); }
+.settings-tab.active { background-color: rgba(255, 178, 77, 0.22); }
+.settings-page { padding: 4px 10px 4px 4px; }
 .icon { opacity: 0.55; }
 .speed {
   font-size: 10px;
@@ -291,6 +330,53 @@ window.lfm-root.solid-csd {
 }
 .runoutput text { font-family: monospace; font-size: 12px; }
 "#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlashCommandSpec {
+    name: &'static str,
+    description: &'static str,
+}
+
+const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec { name: "settings", description: "Open settings" },
+    SlashCommandSpec { name: "keys", description: "Manage API keys" },
+    SlashCommandSpec { name: "cloud", description: "Cloud AI provider & model" },
+    SlashCommandSpec { name: "clear", description: "Start a fresh conversation" },
+    SlashCommandSpec { name: "apps", description: "Switch to Apps mode" },
+    SlashCommandSpec { name: "ai", description: "Switch to AI mode" },
+    SlashCommandSpec { name: "pin", description: "Toggle keep overlay in foreground" },
+    SlashCommandSpec { name: "allow", description: "Toggle allow-all commands" },
+    SlashCommandSpec { name: "help", description: "Show slash commands & shortcuts" },
+    SlashCommandSpec { name: "quit", description: "Close LFM3 Ask" },
+];
+
+/// Commands matching a typed prefix (empty prefix shows all). The leading '/'
+/// is hidden in command mode, so a stray '/' is tolerated for convenience.
+fn slash_command_matches(prefix: &str) -> Vec<&'static SlashCommandSpec> {
+    let query = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|spec| spec.name.starts_with(&query))
+        .collect()
+}
+
+/// Resolve input in command mode to one command: exact name wins, otherwise a
+/// unique prefix match is accepted. Ambiguous/unknown input returns None.
+fn resolve_slash_command(input: &str) -> Option<&'static SlashCommandSpec> {
+    let query = input.trim().trim_start_matches('/').to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    if let Some(exact) = SLASH_COMMANDS.iter().find(|spec| spec.name == query) {
+        return Some(exact);
+    }
+    let matches = slash_command_matches(&query);
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
 
 enum Event {
     Progress(String),
@@ -418,90 +504,104 @@ fn show_confirm_dialog(parent: &ApplicationWindow, request: backend::ToolConfirm
 
 const CLOUD_MODEL_DEFAULT_ID: &str = "__default__";
 
-/// Provider ids shown in settings: built-ins plus any provider with a saved
-/// key or explicitly selected in config, preserving built-in order first.
-fn cloud_key_provider_ids(cfg: &config::CloudConfig) -> Vec<String> {
-    let mut ids: Vec<String> = cloud::BUILTIN_PROVIDER_IDS
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
-    let mut extras: Vec<String> = cfg
-        .api_keys
-        .keys()
-        .filter(|id| !ids.iter().any(|known| known == *id))
-        .filter(|id| !id.eq_ignore_ascii_case("auto"))
-        .cloned()
-        .collect();
+/// Provider ids shown in the API Keys tab: the user's saved/configured
+/// providers first, then the built-in Kimi/OpenCode entries useful before any
+/// key exists. The full models.dev catalog is available through Add provider.
+fn cloud_key_provider_ids(cfg: &config::CloudConfig, catalog: &cloud::Catalog) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
     let selected = cfg.provider.trim();
-    if !selected.is_empty()
-        && !selected.eq_ignore_ascii_case("auto")
-        && !ids.iter().any(|known| known == selected)
-        && !extras.iter().any(|known| known == selected)
-    {
-        extras.push(selected.to_string());
+    if !selected.is_empty() && !selected.eq_ignore_ascii_case("auto") {
+        ids.push(selected.to_string());
     }
-    extras.sort();
-    ids.extend(extras);
+    for id in cfg.api_keys.keys() {
+        if !id.eq_ignore_ascii_case("auto") && !ids.iter().any(|known| known == id) {
+            ids.push(id.clone());
+        }
+    }
+    for id in cloud::BUILTIN_PROVIDER_IDS {
+        if !ids.iter().any(|known| known == id) {
+            ids.push((*id).to_string());
+        }
+    }
+    // Drop unknown ids without catalog metadata (except explicitly keyed ones).
+    ids.retain(|id| {
+        catalog.get(id).is_some() || cfg.api_key(id).is_some() || cfg.provider == *id
+    });
     ids
 }
 
-fn cloud_provider_label(id: &str, catalog: &cloud::Catalog) -> String {
-    match catalog.get(id) {
-        Some(provider) => format!("{} ({})", provider.name, provider.id),
-        None => id.to_string(),
+fn cloud_provider_label(provider_id: &str, catalog: &cloud::Catalog) -> String {
+    match catalog.get(provider_id) {
+        Some(provider) if provider.name != provider_id => {
+            format!("{} ({})", provider.name, provider.id)
+        }
+        _ => provider_id.to_string(),
     }
 }
 
-#[allow(deprecated)] // GtkComboBoxText is deprecated in GTK 4.10 but still supported.
+/// Provider dropdown for the Cloud AI tab. Auto + every models.dev provider,
+/// ordered with active/keyed providers first, then alphabetical.
 fn populate_cloud_providers(
     combo: &ComboBoxText,
     cfg: &config::CloudConfig,
     catalog: &cloud::Catalog,
-    selected_provider: &str,
+    selected: &str,
 ) {
     combo.remove_all();
-    combo.append(Some("auto"), "Auto (first provider with a saved key)");
-    for id in cloud_key_provider_ids(cfg) {
-        let label = cloud_provider_label(&id, catalog);
-        combo.append(Some(&id), &label);
+    combo.append(Some("auto"), "Auto — first provider with a saved key");
+    let mut ordered: Vec<String> = Vec::new();
+    for id in cloud_key_provider_ids(cfg, catalog) {
+        if catalog.get(&id).is_some() && !ordered.contains(&id) {
+            ordered.push(id);
+        }
     }
-    let selected = if selected_provider.trim().is_empty() {
+    for provider in catalog.all_providers() {
+        if !ordered.contains(&provider.id) {
+            ordered.push(provider.id.clone());
+        }
+    }
+    for id in &ordered {
+        let provider = catalog.get(id);
+        let name = provider
+            .map(|p| p.name.as_str())
+            .unwrap_or(id.as_str());
+        let marker = if cfg.api_key(id).is_some() { "  • key saved" } else { "" };
+        combo.append(Some(id), &format!("{name} ({id}){marker}"));
+    }
+    let target = if selected.trim().is_empty() || selected == "auto" {
         "auto"
     } else {
-        selected_provider.trim()
+        selected
     };
-    let _ = combo.set_active_id(Some(selected));
+    let _ = combo.set_active_id(Some(target));
     if combo.active_id().is_none() {
         let _ = combo.set_active_id(Some("auto"));
     }
 }
 
-#[allow(deprecated)] // GtkComboBoxText is deprecated in GTK 4.10 but still supported.
+/// Model dropdown for a selected provider (or the recommended model for Auto).
 fn populate_cloud_models(
     combo: &ComboBoxText,
     provider_id: &str,
     catalog: &cloud::Catalog,
-    selected_model: &str,
+    selected: &str,
 ) {
     combo.remove_all();
-    if provider_id.eq_ignore_ascii_case("auto") || provider_id.trim().is_empty() {
-        combo.append(
-            Some(CLOUD_MODEL_DEFAULT_ID),
-            "Default for chosen provider (from models.dev)",
-        );
+    combo.append(Some(CLOUD_MODEL_DEFAULT_ID), "Default — recommended model");
+    if provider_id.trim().is_empty() || provider_id == "auto" {
         let _ = combo.set_active_id(Some(CLOUD_MODEL_DEFAULT_ID));
-        combo.set_sensitive(false);
         return;
     }
-    combo.set_sensitive(true);
-    combo.append(
-        Some(CLOUD_MODEL_DEFAULT_ID),
-        "Default (recommended from models.dev)",
-    );
-    let selected_model = selected_model.trim();
+    let selected_model = selected.trim();
     let mut selected_found = selected_model.is_empty();
     if let Some(provider) = catalog.get(provider_id) {
-        for model in &provider.models {
+        let mut models: Vec<&cloud::ModelInfo> = provider.models.iter().collect();
+        models.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+        for model in models {
             if model.id == selected_model {
                 selected_found = true;
             }
@@ -517,18 +617,17 @@ fn populate_cloud_models(
             combo.append(Some(&model.id), &label);
         }
     }
-    if !selected_found {
+    if !selected_found && !selected_model.is_empty() {
         combo.append(
             Some(selected_model),
             &format!("{selected_model} (saved/custom)"),
         );
     }
-    let target = if selected_model.is_empty() {
+    let _ = combo.set_active_id(Some(if selected_model.is_empty() {
         CLOUD_MODEL_DEFAULT_ID
     } else {
         selected_model
-    };
-    let _ = combo.set_active_id(Some(target));
+    }));
     if combo.active_id().is_none() {
         let _ = combo.set_active_id(Some(CLOUD_MODEL_DEFAULT_ID));
     }
@@ -552,12 +651,38 @@ fn cloud_key_status_text(
     "Not saved".to_string()
 }
 
-/// Small settings dialog opened by typing `/settings` in the input bar.
-/// Lets the user change the Exa API key, configure optional cloud AI providers
-/// (Kimi/Moonshot, OpenCode Zen, other models.dev providers), and enable or
-/// disable built-in tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    CloudAi,
+    ApiKeys,
+    Tools,
+}
+
+impl SettingsTab {
+    fn name(self) -> &'static str {
+        match self {
+            SettingsTab::General => "general",
+            SettingsTab::CloudAi => "cloud",
+            SettingsTab::ApiKeys => "keys",
+            SettingsTab::Tools => "tools",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::CloudAi => "Cloud AI",
+            SettingsTab::ApiKeys => "API Keys",
+            SettingsTab::Tools => "Tools",
+        }
+    }
+}
+
+/// Settings dialog opened by `/settings`, `/keys`, `/cloud`, or the
+/// companion's Settings button. Uses a left-hand tab rail + stack so more
+/// options fit without one long scroll.
 #[allow(deprecated)] // GtkComboBoxText is deprecated in GTK 4.10 but still supported.
-fn show_settings_dialog(parent: &ApplicationWindow) {
+fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
     let cfg = load_settings();
     let catalog = Rc::new(RefCell::new(cloud::load_catalog()));
     let dialog = Window::builder()
@@ -565,7 +690,8 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
         .transient_for(parent)
         .modal(true)
         .decorated(false)
-        .default_width(660)
+        .default_width(900)
+        .default_height(640)
         .resizable(true)
         .build();
     dialog.add_css_class("lfm-root");
@@ -587,26 +713,46 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     }
 
     let outer = GtkBox::new(Orientation::Vertical, 0);
-    outer.set_margin_top(24);
-    outer.set_margin_bottom(24);
-    outer.set_margin_start(28);
-    outer.set_margin_end(28);
+    outer.set_margin_top(18);
+    outer.set_margin_bottom(18);
+    outer.set_margin_start(18);
+    outer.set_margin_end(18);
 
-    let card = GtkBox::new(Orientation::Vertical, 10);
+    let card = GtkBox::new(Orientation::Vertical, 12);
     card.add_css_class("dialoginner");
+    card.set_vexpand(true);
 
+    let header = GtkBox::new(Orientation::Vertical, 3);
     let title = Label::builder().label("Settings").xalign(0.0).build();
     title.add_css_class("md-h2");
-    card.append(&title);
-
+    header.append(&title);
     let config_note = Label::builder()
-        .label(format!("Saved to {}", config::config_path().display()))
+        .label(format!(
+            "Saved to {} (chmod 600 when keys are stored). API keys are shown masked and never logged.",
+            config::config_path().display()
+        ))
         .xalign(0.0)
         .wrap(true)
         .selectable(true)
         .build();
     config_note.add_css_class("note");
-    card.append(&config_note);
+    header.append(&config_note);
+    card.append(&header);
+
+    let body = GtkBox::new(Orientation::Horizontal, 16);
+    body.set_vexpand(true);
+    body.set_hexpand(true);
+
+    let sidebar = GtkBox::new(Orientation::Vertical, 4);
+    sidebar.add_css_class("settings-sidebar");
+    sidebar.set_valign(Align::Start);
+    sidebar.set_size_request(150, -1);
+    let stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(140)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
 
     let form_error = Label::new(None);
     form_error.add_css_class("error");
@@ -614,30 +760,63 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     form_error.set_xalign(0.0);
     form_error.set_visible(false);
 
-    // Optional cloud AI
+    // ----- General tab -----
+    let general_page = GtkBox::new(Orientation::Vertical, 10);
+    general_page.add_css_class("settings-page");
+    let general_title = Label::builder().label("General").xalign(0.0).build();
+    general_title.add_css_class("md-h2");
+    general_page.append(&general_title);
+    let pin_check = gtk::CheckButton::with_label("Keep overlay pinned in foreground (Ctrl+P)");
+    pin_check.set_active(cfg.keep_foreground);
+    general_page.append(&pin_check);
+    let allow_all_check = gtk::CheckButton::with_label(
+        "Allow shell commands without confirmation (Ctrl+Shift+A)",
+    );
+    allow_all_check.set_active(cfg.allow_all_commands);
+    general_page.append(&allow_all_check);
+    let general_note = Label::builder()
+        .label("Slash commands: /settings, /keys, /cloud, /clear, /apps, /ai, /pin, /allow, /help, /quit. Type / in the input bar to enter command mode; Backspace on an empty command exits it. Up/Down recall previous conversations; Ctrl+M opens the companion window.")
+        .xalign(0.0)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    general_note.add_css_class("note");
+    general_page.append(&general_note);
+    let general_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&general_page)
+        .build();
+    stack.add_named(&general_scroll, Some(SettingsTab::General.name()));
+
+    // ----- Cloud AI tab -----
+    let cloud_page = GtkBox::new(Orientation::Vertical, 10);
+    cloud_page.add_css_class("settings-page");
     let cloud_title = Label::builder()
         .label("Cloud AI (optional — Kimi/Moonshot, OpenCode Zen, models.dev)")
         .xalign(0.0)
         .build();
-    cloud_title.add_css_class("md-h3");
-    card.append(&cloud_title);
+    cloud_title.add_css_class("md-h2");
+    cloud_page.append(&cloud_title);
 
     let cloud_check = gtk::CheckButton::with_label(
         "Use cloud AI when online (automatic fallback to local LFM3 when offline/unavailable)",
     );
     cloud_check.set_active(cfg.cloud_ai.enabled);
-    card.append(&cloud_check);
+    cloud_page.append(&cloud_check);
 
     let cloud_note = Label::builder()
         .label(format!(
-            "Provider/model metadata is fetched from models.dev in the background and cached at {} (refreshed daily; bundled Kimi/OpenCode list is used offline). API keys are stored only in config.json (chmod 600), shown masked, and never logged. Leave a key box blank to keep the current key.",
+            "Provider/model metadata is fetched from models.dev in the background and cached at {} (refreshed daily; bundled Kimi/OpenCode list is used offline). Leave API key boxes blank to keep existing keys; use the API Keys tab to add/replace/clear them.",
             cloud::cache_path().display()
         ))
         .xalign(0.0)
         .wrap(true)
         .build();
     cloud_note.add_css_class("note");
-    card.append(&cloud_note);
+    cloud_page.append(&cloud_note);
 
     let configured_provider = {
         let provider = cfg.cloud_ai.provider.trim();
@@ -661,7 +840,7 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     );
     provider_row.append(&provider_label);
     provider_row.append(&provider_combo);
-    card.append(&provider_row);
+    cloud_page.append(&provider_row);
 
     let model_row = GtkBox::new(Orientation::Horizontal, 8);
     let model_label = Label::builder().label("Model").xalign(0.0).build();
@@ -676,7 +855,7 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     );
     model_row.append(&model_label);
     model_row.append(&model_combo);
-    card.append(&model_row);
+    cloud_page.append(&model_row);
 
     let provider_note = Label::builder()
         .label("Auto picks the first provider with a saved key (Kimi/Moonshot, Kimi China, OpenCode Zen, then other saved providers). Provider/model changes apply to the next question; Auto uses the provider's recommended model.")
@@ -684,9 +863,7 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
         .wrap(true)
         .build();
     provider_note.add_css_class("note");
-    card.append(&provider_note);
-
-    // Keep model choices in sync with the selected provider.
+    cloud_page.append(&provider_note);
     {
         let catalog = catalog.clone();
         let model_combo = model_combo.clone();
@@ -699,18 +876,190 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
             populate_cloud_models(&model_combo, &provider_id, &catalog, "");
         });
     }
+    let cloud_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&cloud_page)
+        .build();
+    stack.add_named(&cloud_scroll, Some(SettingsTab::CloudAi.name()));
 
-    let keys_title = Label::builder()
-        .label("Cloud API keys (masked; never logged)")
+    // ----- API Keys tab -----
+    let keys_page = GtkBox::new(Orientation::Vertical, 10);
+    keys_page.add_css_class("settings-page");
+    let keys_title = Label::builder().label("API Keys").xalign(0.0).build();
+    keys_title.add_css_class("md-h2");
+    keys_page.append(&keys_title);
+
+    let cloud_keys_title = Label::builder()
+        .label("Cloud provider keys (masked; never logged)")
         .xalign(0.0)
         .build();
-    keys_title.add_css_class("md-h3");
-    card.append(&keys_title);
+    cloud_keys_title.add_css_class("md-h3");
+    keys_page.append(&cloud_keys_title);
+
+    // Compact sub-tabs: current providers vs full models.dev catalog picker.
+    let keys_switch = StackSwitcher::new();
+    keys_switch.set_halign(Align::Start);
+    let keys_stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(120)
+        .vhomogeneous(false)
+        .hhomogeneous(true)
+        .build();
+    keys_switch.set_stack(Some(&keys_stack));
+    keys_page.append(&keys_switch);
+
+    let current_keys_page = GtkBox::new(Orientation::Vertical, 8);
+    let add_provider_page = GtkBox::new(Orientation::Vertical, 8);
+    keys_stack.add_titled(&current_keys_page, Some("current"), "Current providers");
+    keys_stack.add_titled(&add_provider_page, Some("catalog"), "Add provider");
+
+    // ----- Add provider page: every models.dev provider, searchable -----
+    let add_note = Label::builder()
+        .label("Choose any provider from models.dev, paste its API key, then Save / Add. The provider is added to Current providers and selected in Cloud AI.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    add_note.add_css_class("note");
+    add_provider_page.append(&add_note);
+    let add_search = SearchEntry::new();
+    add_search.set_placeholder_text(Some("Search providers (e.g. openrouter, groq, mistral, grok, kimi)…"));
+    add_search.set_hexpand(true);
+    add_provider_page.append(&add_search);
+    let add_list = GtkBox::new(Orientation::Vertical, 2);
+    let add_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(180)
+        .max_content_height(300)
+        .propagate_natural_height(true)
+        .child(&add_list)
+        .build();
+    add_provider_page.append(&add_scroll);
+    let add_provider_row = GtkBox::new(Orientation::Horizontal, 8);
+    let add_provider_entry = Entry::new();
+    add_provider_entry.set_placeholder_text(Some("Selected provider id"));
+    add_provider_entry.set_width_chars(26);
+    let add_key_entry = Entry::new();
+    add_key_entry.set_visibility(false);
+    add_key_entry.set_hexpand(true);
+    add_key_entry.set_placeholder_text(Some("Paste API key for the selected provider"));
+    let add_button = Button::with_label("Save & add provider");
+    add_button.add_css_class("suggested-action");
+    add_provider_row.append(&add_provider_entry);
+    add_provider_row.append(&add_key_entry);
+    add_provider_row.append(&add_button);
+    add_provider_page.append(&add_provider_row);
+    let add_status = Label::builder().label("").xalign(0.0).wrap(true).build();
+    add_status.add_css_class("note");
+    add_provider_page.append(&add_status);
+    let add_providers_state: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    let rebuild_add_providers: Rc<dyn Fn(&str)> = {
+        let add_list = add_list.clone();
+        let add_provider_entry = add_provider_entry.clone();
+        let add_status = add_status.clone();
+        let add_providers_state = add_providers_state.clone();
+        let catalog = catalog.clone();
+        let cfg_cloud = cfg.cloud_ai.clone();
+        Rc::new(move |query: &str| {
+            while let Some(child) = add_list.first_child() {
+                add_list.remove(&child);
+            }
+            add_providers_state.borrow_mut().clear();
+            let query = query.trim().to_ascii_lowercase();
+            let catalog_borrow = catalog.borrow();
+            let mut shown = 0usize;
+            for provider in catalog_borrow.all_providers() {
+                if !query.is_empty()
+                    && !provider.name.to_ascii_lowercase().contains(&query)
+                    && !provider.id.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let keyed = cfg_cloud.api_key(&provider.id).is_some();
+                let label = format!(
+                    "{}{}  ·  {} providers models",
+                    provider.name,
+                    if keyed { "  (key saved)" } else { "" },
+                    provider.models.len()
+                );
+                let button = Button::builder().label(&label).halign(Align::Fill).build();
+                button.add_css_class("model-row-btn");
+                let provider_id = provider.id.clone();
+                let provider_name = provider.name.clone();
+                let add_provider_entry = add_provider_entry.clone();
+                let add_status = add_status.clone();
+                button.connect_clicked(move |clicked| {
+                    add_provider_entry.set_text(&provider_id);
+                    add_status.set_label(&format!(
+                        "Selected {}. Paste a key and click Save & add provider.",
+                        provider_name
+                    ));
+                    clicked.remove_css_class("selected");
+                });
+                add_list.append(&button);
+                add_providers_state.borrow_mut().push((provider.id.clone(), button));
+                shown += 1;
+                if shown >= 250 {
+                    break;
+                }
+            }
+            if shown == 0 {
+                let none = Label::builder()
+                    .label("No models.dev provider matches this search")
+                    .xalign(0.0)
+                    .build();
+                none.add_css_class("note");
+                add_list.append(&none);
+            }
+        })
+    };
+    rebuild_add_providers("");
+    {
+        let rebuild_add_providers = rebuild_add_providers.clone();
+        add_search.connect_search_changed(move |search| {
+            rebuild_add_providers(&search.text());
+        });
+    }
+    // Clicking Add provider also triggers a catalog refresh if it was stale.
+    {
+        let add_switch = keys_switch.clone();
+        let add_search = add_search.clone();
+        let rebuild_add_providers = rebuild_add_providers.clone();
+        let catalog = catalog.clone();
+        let keys_stack_for_signal = keys_stack.clone();
+        let keys_stack = keys_stack.clone();
+        let add_status = add_status.clone();
+        keys_stack_for_signal.connect_visible_child_name_notify(move |_| {
+            if keys_stack.visible_child_name().as_deref() == Some("catalog") {
+                cloud::spawn_refresh_if_stale();
+                if cloud::is_refreshing() {
+                    let catalog = catalog.clone();
+                    let rebuild_add_providers = rebuild_add_providers.clone();
+                    let add_search = add_search.clone();
+                    let add_status = add_status.clone();
+                    glib::timeout_add_local(Duration::from_millis(300), move || {
+                        if cloud::is_refreshing() {
+                            return glib::ControlFlow::Continue;
+                        }
+                        *catalog.borrow_mut() = cloud::load_catalog();
+                        rebuild_add_providers(&add_search.text());
+                        add_status.set_label("Provider catalog refreshed from models.dev.");
+                        glib::ControlFlow::Break
+                    });
+                }
+            }
+        });
+        let _ = add_switch;
+    }
 
     let mut key_rows: Vec<(String, Entry)> = Vec::new();
     {
         let catalog_borrow = catalog.borrow();
-        let provider_ids = cloud_key_provider_ids(&cfg.cloud_ai);
+        let provider_ids = cloud_key_provider_ids(&cfg.cloud_ai, &catalog_borrow);
         for provider_id in provider_ids {
             let env_names: Vec<String> = catalog_borrow
                 .get(&provider_id)
@@ -748,15 +1097,14 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
             ));
             row.append(&top);
             row.append(&key_entry);
-            card.append(&row);
+            current_keys_page.append(&row);
 
             {
                 let provider_id = provider_id.clone();
                 let key_entry = key_entry.clone();
                 let status_label = status_label.clone();
-                let handler_button = clear_button.clone();
                 let click_button = clear_button.clone();
-                handler_button.connect_clicked(move |_| {
+                clear_button.connect_clicked(move |_| {
                     let mut settings = load_settings();
                     settings.cloud_ai.clear_api_key(&provider_id);
                     save_settings(&settings);
@@ -773,45 +1121,24 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
         }
     }
 
-    // Generic key entry for any other models.dev provider (e.g. openrouter).
-    let custom_key_title = Label::builder()
-        .label("Add key for another models.dev provider (optional)")
-        .xalign(0.0)
-        .build();
-    custom_key_title.add_css_class("note");
-    card.append(&custom_key_title);
-    let custom_row = GtkBox::new(Orientation::Horizontal, 8);
-    let custom_provider_entry = Entry::new();
-    custom_provider_entry.set_placeholder_text(Some("provider id (e.g. openrouter)"));
-    custom_provider_entry.set_width_chars(22);
-    let custom_key_entry = Entry::new();
-    custom_key_entry.set_visibility(false);
-    custom_key_entry.set_hexpand(true);
-    custom_key_entry.set_placeholder_text(Some("API key for that provider"));
-    let custom_add_button = Button::with_label("Save key");
-    custom_add_button.add_css_class("smallbtn");
-    custom_row.append(&custom_provider_entry);
-    custom_row.append(&custom_key_entry);
-    custom_row.append(&custom_add_button);
-    card.append(&custom_row);
-    let custom_status_label = Label::builder()
-        .label("Other providers must exist in models.dev; after saving a new key, reopen /settings to select it and its models.")
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    custom_status_label.add_css_class("note");
-    card.append(&custom_status_label);
+    // Save & add provider from the catalog tab.
     {
-        let custom_provider_entry = custom_provider_entry.clone();
-        let custom_key_entry = custom_key_entry.clone();
-        let custom_status_label = custom_status_label.clone();
+        let add_provider_entry = add_provider_entry.clone();
+        let add_key_entry = add_key_entry.clone();
+        let add_status = add_status.clone();
         let form_error = form_error.clone();
-        custom_add_button.connect_clicked(move |_| {
-            let provider_id = custom_provider_entry.text().trim().to_string();
-            let key = custom_key_entry.text().trim().to_string();
+        let catalog = catalog.clone();
+        let keys_stack = keys_stack.clone();
+        let keys_switch = keys_switch.clone();
+        let cloud_check = cloud_check.clone();
+        let provider_combo = provider_combo.clone();
+        let model_combo = model_combo.clone();
+        let add_button = add_button.clone();
+        add_button.connect_clicked(move |_| {
+            let provider_id = add_provider_entry.text().trim().to_string();
+            let key = add_key_entry.text().trim().to_string();
             if provider_id.is_empty() || provider_id.eq_ignore_ascii_case("auto") {
-                form_error.set_label("Enter the models.dev provider id to save a key for.");
-                form_error.set_visible(true);
+                add_status.set_label("Pick a provider from the list or enter its models.dev id.");
                 return;
             }
             if !cloud::is_valid_api_key(&key) {
@@ -823,79 +1150,170 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
             }
             let mut settings = load_settings();
             settings.cloud_ai.set_api_key(&provider_id, &key);
+            // Adding a provider via this flow is an explicit opt-in to cloud use.
+            settings.cloud_ai.enabled = true;
             save_settings(&settings);
             form_error.set_visible(false);
-            custom_provider_entry.set_text("");
-            custom_key_entry.set_text("");
-            custom_status_label.set_label(&format!(
-                "Saved key for {provider_id}. Reopen /settings to select it and its models."
+            add_key_entry.set_text("");
+            add_status.set_label(&format!(
+                "Added {provider_id}. It is selected for Cloud AI and listed under Current providers."
             ));
+            cloud_check.set_active(true);
+            {
+                let catalog = catalog.borrow();
+                populate_cloud_providers(&provider_combo, &settings.cloud_ai, &catalog, &provider_id);
+                populate_cloud_models(&model_combo, &provider_id, &catalog, "");
+            }
+            keys_stack.set_visible_child_name("current");
+            let _ = keys_switch;
+            // Reload the dialog's current-provider rows by reopening on the
+            // same tab is avoided; tell the user to Save/close or reopen.
         });
     }
 
-    // Exa API key
     let key_title = Label::builder()
         .label("Exa API key (web_search)")
         .xalign(0.0)
         .build();
     key_title.add_css_class("md-h3");
-    card.append(&key_title);
-
-    let key_entry = Entry::new();
-    key_entry.set_visibility(false);
-    key_entry.set_text(&cfg.exa_api_key);
-    if cfg.exa_api_key.is_empty() && std::env::var_os("EXA_API_KEY").is_some() {
-        key_entry.set_placeholder_text(Some(
-            "Using EXA_API_KEY environment variable (leave blank to keep it)",
-        ));
+    keys_page.append(&key_title);
+    let exa_saved = !cfg.exa_api_key.trim().is_empty();
+    let exa_status_text = if exa_saved {
+        format!("Saved: {}", config::mask_api_key(&cfg.exa_api_key))
+    } else if std::env::var_os("EXA_API_KEY").is_some() {
+        "Using env var EXA_API_KEY (no key saved)".to_string()
     } else {
-        key_entry.set_placeholder_text(Some(
-            "Paste Exa API key (leave blank to clear / use env var)",
-        ));
+        "Not saved".to_string()
+    };
+    let exa_top = GtkBox::new(Orientation::Horizontal, 8);
+    let exa_status_label = Label::builder()
+        .label(exa_status_text)
+        .xalign(1.0)
+        .hexpand(true)
+        .build();
+    exa_status_label.add_css_class("note");
+    let exa_clear_button = Button::with_label("Clear");
+    exa_clear_button.add_css_class("smallbtn");
+    exa_clear_button.set_sensitive(exa_saved);
+    exa_top.append(&exa_status_label);
+    exa_top.append(&exa_clear_button);
+    keys_page.append(&exa_top);
+    let exa_entry = Entry::new();
+    exa_entry.set_visibility(false);
+    exa_entry.set_placeholder_text(Some(
+        "Paste new Exa API key (leave blank to keep current / use env var)",
+    ));
+    keys_page.append(&exa_entry);
+    {
+        let exa_entry = exa_entry.clone();
+        let exa_status_label = exa_status_label.clone();
+        let exa_clear_for_click = exa_clear_button.clone();
+        exa_clear_button.connect_clicked(move |_| {
+            let mut settings = load_settings();
+            settings.exa_api_key.clear();
+            save_settings(&settings);
+            exa_entry.set_text("");
+            let text = if std::env::var_os("EXA_API_KEY").is_some() {
+                "Using env var EXA_API_KEY (no key saved)".to_string()
+            } else {
+                "Not saved".to_string()
+            };
+            exa_status_label.set_label(&text);
+            exa_clear_for_click.set_sensitive(false);
+        });
     }
-    card.append(&key_entry);
     let key_note = Label::builder()
         .label("Used only by the web_search tool for local Exa requests; stored in config.json (chmod 600).")
         .xalign(0.0)
         .wrap(true)
         .build();
     key_note.add_css_class("note");
-    card.append(&key_note);
-
-    // Tools
-    let tools_title = Label::builder().label("Tools").xalign(0.0).build();
-    tools_title.add_css_class("md-h3");
-    card.append(&tools_title);
-
-    let tools_scroll = ScrolledWindow::builder()
+    keys_page.append(&key_note);
+    let keys_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
-        .max_content_height(180)
-        .min_content_height(90)
-        .propagate_natural_height(true)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&keys_page)
         .build();
-    let tools_box = GtkBox::new(Orientation::Vertical, 4);
+    stack.add_named(&keys_scroll, Some(SettingsTab::ApiKeys.name()));
+
+    // ----- Tools tab -----
+    let tools_page = GtkBox::new(Orientation::Vertical, 10);
+    tools_page.add_css_class("settings-page");
+    let tools_title = Label::builder().label("Tools").xalign(0.0).build();
+    tools_title.add_css_class("md-h2");
+    tools_page.append(&tools_title);
+
+    let tools_list = GtkBox::new(Orientation::Vertical, 4);
     let mut tool_checks: Vec<(String, gtk::CheckButton)> = Vec::new();
     for (name, desc) in backend::tool_catalog() {
         let check = gtk::CheckButton::with_label(&format!("{name} — {desc}"));
         check.set_active(cfg.tool_enabled(&name));
         check.set_tooltip_text(Some(&format!("{name}: {desc}")));
         check.set_halign(Align::Start);
-        tools_box.append(&check);
+        tools_list.append(&check);
         tool_checks.push((name, check));
     }
-    tools_scroll.set_child(Some(&tools_box));
-    card.append(&tools_scroll);
+    tools_page.append(&tools_list);
     let tools_note = Label::builder()
         .label("Unchecked tools are hidden from the model and refused by the app. Changes apply to the next question.")
         .xalign(0.0)
         .wrap(true)
         .build();
     tools_note.add_css_class("note");
-    card.append(&tools_note);
+    tools_page.append(&tools_note);
+    let tools_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .hexpand(true)
+        .child(&tools_page)
+        .build();
+    stack.add_named(&tools_scroll, Some(SettingsTab::Tools.name()));
 
+    // Left-hand tab rail (horizontal labels, stacked vertically).
+    let tabs = [
+        (SettingsTab::General, Button::with_label(SettingsTab::General.label())),
+        (SettingsTab::CloudAi, Button::with_label(SettingsTab::CloudAi.label())),
+        (SettingsTab::ApiKeys, Button::with_label(SettingsTab::ApiKeys.label())),
+        (SettingsTab::Tools, Button::with_label(SettingsTab::Tools.label())),
+    ];
+    for (_, button) in &tabs {
+        button.add_css_class("settings-tab");
+        button.set_halign(Align::Fill);
+        sidebar.append(button);
+    }
+    let select_tab: Rc<dyn Fn(SettingsTab)> = {
+        let stack = stack.clone();
+        let buttons: Vec<(SettingsTab, Button)> = tabs
+            .iter()
+            .map(|(tab, button)| (*tab, button.clone()))
+            .collect();
+        Rc::new(move |tab: SettingsTab| {
+            stack.set_visible_child_name(tab.name());
+            for (button_tab, button) in &buttons {
+                if *button_tab == tab {
+                    button.add_css_class("active");
+                } else {
+                    button.remove_css_class("active");
+                }
+            }
+        })
+    };
+    for (tab, button) in &tabs {
+        let select_tab = select_tab.clone();
+        let tab = *tab;
+        button.connect_clicked(move |_| select_tab(tab));
+    }
+    select_tab(initial_tab);
+
+    body.append(&sidebar);
+    body.append(&stack);
+    card.append(&body);
     card.append(&form_error);
 
+    // Footer buttons
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(Align::End);
     let cancel_button = Button::with_label("Cancel");
@@ -905,15 +1323,7 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     buttons.append(&save_button);
     card.append(&buttons);
 
-    let scroller = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_height(360)
-        .max_content_height(660)
-        .propagate_natural_height(true)
-        .build();
-    scroller.set_child(Some(&card));
-    outer.append(&scroller);
+    outer.append(&card);
     dialog.set_child(Some(&outer));
 
     {
@@ -922,13 +1332,15 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
     }
     {
         let dialog = dialog.clone();
-        let key_entry = key_entry.clone();
+        let exa_entry = exa_entry.clone();
         let tool_checks = tool_checks.clone();
         let key_rows = key_rows.clone();
         let cloud_check = cloud_check.clone();
         let provider_combo = provider_combo.clone();
         let model_combo = model_combo.clone();
         let form_error = form_error.clone();
+        let pin_check = pin_check.clone();
+        let allow_all_check = allow_all_check.clone();
         save_button.connect_clicked(move |_| {
             let pending_keys: Vec<(String, String)> = key_rows
                 .iter()
@@ -947,9 +1359,21 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
                 form_error.set_visible(true);
                 return;
             }
+            let new_exa = exa_entry.text().trim().to_string();
+            if !new_exa.is_empty() && !cloud::is_valid_api_key(&new_exa) {
+                form_error.set_label(
+                    "The Exa API key contains spaces/control characters or is too long.",
+                );
+                form_error.set_visible(true);
+                return;
+            }
 
             let mut settings = load_settings();
-            settings.exa_api_key = key_entry.text().trim().to_string();
+            if !new_exa.is_empty() {
+                settings.exa_api_key = new_exa;
+            }
+            settings.keep_foreground = pin_check.is_active();
+            settings.allow_all_commands = allow_all_check.is_active();
             settings.disabled_tools = tool_checks
                 .iter()
                 .filter(|(_, check)| !check.is_active())
@@ -980,8 +1404,7 @@ fn show_settings_dialog(parent: &ApplicationWindow) {
         });
     }
 
-    // Kick off a background models.dev refresh if the cache is stale; update
-    // the provider/model lists when it completes (never blocks the UI thread).
+    // Refresh the models.dev catalog in the background if stale.
     cloud::spawn_refresh_if_stale();
     if cloud::is_refreshing() {
         let catalog = catalog.clone();
@@ -1845,9 +2268,81 @@ enum Mode {
 
 #[derive(Clone)]
 struct AppEntry {
-    app: gio::AppInfo,
+    app: Option<gio::AppInfo>,
+    id: String,
     name: String,
     subtitle: String,
+}
+
+fn resolve_app(entry: &AppEntry) -> Option<gio::AppInfo> {
+    if let Some(app) = &entry.app {
+        return Some(app.clone());
+    }
+    if entry.id.is_empty() {
+        return None;
+    }
+    gio::AppInfo::all()
+        .into_iter()
+        .find(|app| app.id().as_deref() == Some(entry.id.as_str()))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedApp {
+    id: String,
+    name: String,
+    subtitle: String,
+}
+
+fn app_cache_path() -> PathBuf {
+    config::data_dir().join("apps-cache.json")
+}
+
+/// Load the persisted desktop-entry summary for instant app-list rendering.
+/// Files/icons are resolved by id lazily through GDesktopAppInfo when needed.
+fn load_cached_apps() -> Vec<AppEntry> {
+    let Ok(text) = fs::read_to_string(app_cache_path()) else {
+        return Vec::new();
+    };
+    let Ok(cached) = serde_json::from_str::<Vec<CachedApp>>(&text) else {
+        return Vec::new();
+    };
+    cached
+        .into_iter()
+        .map(|entry| AppEntry {
+            app: None,
+            id: entry.id,
+            name: entry.name,
+            subtitle: entry.subtitle,
+        })
+        .collect()
+}
+
+fn save_cached_apps(apps: &[AppEntry]) {
+    let cached: Vec<CachedApp> = apps
+        .iter()
+        .map(|entry| CachedApp {
+            id: if entry.id.is_empty() {
+                entry.app.as_ref().and_then(|app| app.id()).map(|s| s.to_string()).unwrap_or_default()
+            } else {
+                entry.id.clone()
+            },
+            name: entry.name.clone(),
+            subtitle: entry.subtitle.clone(),
+        })
+        .collect();
+    let Ok(dir) = app_cache_path().parent().map(PathBuf::from).ok_or(()) else {
+        return;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string(&cached) else {
+        return;
+    };
+    let tmp = dir.join(format!(".apps-cache.{}.tmp", std::process::id()));
+    if fs::write(&tmp, json).is_ok() {
+        let _ = fs::rename(&tmp, app_cache_path());
+    }
 }
 
 fn load_apps() -> Vec<AppEntry> {
@@ -1864,8 +2359,10 @@ fn load_apps() -> Vec<AppEntry> {
                 .description()
                 .map(|d| d.to_string())
                 .unwrap_or_default();
+            let id = app.id().map(|s| s.to_string()).unwrap_or_default();
             Some(AppEntry {
-                app,
+                app: Some(app),
+                id,
                 name,
                 subtitle,
             })
@@ -2239,8 +2736,28 @@ fn build_ui(app: &Application) -> ApplicationWindow {
     speed_label.add_css_class("speed");
     bar.append(&speed_label);
 
-    // Bar first (fixed at top), content cards below it.
+    // Slash-command suggestion panel, shown directly below the input bar.
+    let command_panel = GtkBox::new(Orientation::Vertical, 6);
+    command_panel.add_css_class("command-panel");
+    let command_title = Label::builder()
+        .label("Slash commands — type to filter, Enter runs, Backspace exits")
+        .xalign(0.0)
+        .build();
+    command_title.add_css_class("command-title");
+    command_panel.append(&command_title);
+    let command_flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .max_children_per_line(2)
+        .column_spacing(6)
+        .row_spacing(4)
+        .homogeneous(false)
+        .build();
+    command_panel.append(&command_flow);
+    command_panel.set_visible(false);
+
+    // Bar first (fixed at top), command suggestions and content cards below it.
     panel.append(&bar);
+    panel.append(&command_panel);
     panel.append(&apps_card);
     panel.append(&results_card);
 
@@ -2383,7 +2900,7 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         });
     }
     let mode = Rc::new(RefCell::new(Mode::Apps));
-    let apps = Rc::new(load_apps());
+    let apps: Rc<RefCell<Vec<AppEntry>>> = Rc::new(RefCell::new(load_cached_apps()));
     let visible_apps: Rc<RefCell<Vec<AppEntry>>> = Rc::new(RefCell::new(Vec::new()));
     let selected: Rc<Cell<usize>> = Rc::new(Cell::new(0));
     let app_rows: Rc<RefCell<Vec<GtkBox>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2710,7 +3227,15 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 apps_list.remove(&child);
             }
             app_rows.borrow_mut().clear();
-            let filtered = filter_apps(&apps, &entry.text());
+            let apps_borrow = apps.borrow();
+            if apps_borrow.is_empty() {
+                visible_apps.borrow_mut().clear();
+                selected.set(0);
+                apps_adj.set_value(0.0);
+                schedule_region_update();
+                return;
+            }
+            let filtered = filter_apps(&apps_borrow, &entry.text());
             if filtered.is_empty() {
                 let empty = Label::builder()
                     .label("No matching applications")
@@ -2728,7 +3253,8 @@ fn build_ui(app: &Application) -> ApplicationWindow {
             for app_entry in &filtered {
                 let row = GtkBox::new(Orientation::Horizontal, 10);
                 row.add_css_class("app-row");
-                let image = match app_entry.app.icon() {
+                let icon = app_entry.app.as_ref().and_then(|app| app.icon());
+                let image = match icon {
                     Some(icon) => Image::from_gicon(&icon),
                     None => Image::from_icon_name("application-x-executable"),
                 };
@@ -2754,10 +3280,12 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 }
                 row.append(&text_box);
                 let click = GestureClick::new();
-                let app = app_entry.app.clone();
+                let app = resolve_app(app_entry);
                 let window = window.clone();
                 click.connect_pressed(move |_, _, _, _| {
-                    launch_app(&app, &window);
+                    if let Some(ref app) = app {
+                        launch_app(app, &window);
+                    }
                 });
                 row.add_controller(click);
                 apps_list.append(&row);
@@ -2838,11 +3366,206 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         })
     };
 
-    // Typing filters the app list in Apps mode.
+    // --- Slash command mode ------------------------------------------
+    let command_mode = Rc::new(Cell::new(false));
+    let syncing_command_text = Rc::new(Cell::new(false));
+    let exit_command_mode: Rc<dyn Fn()> = {
+        let command_mode = command_mode.clone();
+        let syncing = syncing_command_text.clone();
+        let entry = entry.clone();
+        let bar = bar.clone();
+        let command_panel = command_panel.clone();
+        let refresh_mode = refresh_mode.clone();
+        Rc::new(move || {
+            if !command_mode.replace(false) {
+                return;
+            }
+            bar.remove_css_class("command-mode");
+            command_panel.set_visible(false);
+            syncing.set(true);
+            entry.set_text("");
+            syncing.set(false);
+            refresh_mode();
+            entry.grab_focus();
+        })
+    };
+    let execute_command: Rc<dyn Fn(&str)> = {
+        let window = window.clone();
+        let mode = mode.clone();
+        let messages_box = messages_box.clone();
+        let state = state.clone();
+        let conversation_id = conversation_id.clone();
+        let speed_label = speed_label.clone();
+        let results_card = results_card.clone();
+        let adj = adj.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        let pinned = pinned.clone();
+        let pin_label = pin_label.clone();
+        let update_input_region = update_input_region.clone();
+        let toggle_allow_all = toggle_allow_all.clone();
+        let exit_command_mode = exit_command_mode.clone();
+        Rc::new(move |raw: &str| {
+            let cmd = raw.trim().trim_start_matches('/').to_ascii_lowercase();
+            match cmd.as_str() {
+                "settings" => {
+                    exit_command_mode();
+                    show_settings_dialog(&window, SettingsTab::General);
+                }
+                "keys" => {
+                    exit_command_mode();
+                    show_settings_dialog(&window, SettingsTab::ApiKeys);
+                }
+                "cloud" => {
+                    exit_command_mode();
+                    show_settings_dialog(&window, SettingsTab::CloudAi);
+                }
+                "clear" | "new" => {
+                    while let Some(child) = messages_box.first_child() {
+                        messages_box.remove(&child);
+                    }
+                    state.borrow_mut().history.clear();
+                    *conversation_id.borrow_mut() = None;
+                    speed_label.set_label("");
+                    results_card.set_visible(false);
+                    adj.set_value(0.0);
+                    schedule_region_update();
+                    exit_command_mode();
+                }
+                "apps" => {
+                    *mode.borrow_mut() = Mode::Apps;
+                    exit_command_mode();
+                    schedule_region_update();
+                }
+                "ai" => {
+                    *mode.borrow_mut() = Mode::Ai;
+                    exit_command_mode();
+                    schedule_region_update();
+                }
+                "pin" => {
+                    let next = !pinned.get();
+                    pinned.set(next);
+                    let mut settings = load_settings();
+                    settings.keep_foreground = next;
+                    save_settings(&settings);
+                    pin_label.set_visible(next);
+                    update_input_region();
+                    schedule_region_update();
+                    exit_command_mode();
+                }
+                "allow" => {
+                    toggle_allow_all();
+                    exit_command_mode();
+                }
+                "help" => {
+                    *mode.borrow_mut() = Mode::Ai;
+                    exit_command_mode();
+                    let help_box = GtkBox::new(Orientation::Vertical, 4);
+                    let help_title = Label::builder()
+                        .label("Slash commands")
+                        .xalign(0.0)
+                        .build();
+                    help_title.add_css_class("md-h3");
+                    help_box.append(&help_title);
+                    for spec in SLASH_COMMANDS {
+                        let line = Label::builder()
+                            .label(format!("/{} — {}", spec.name, spec.description))
+                            .xalign(0.0)
+                            .wrap(true)
+                            .selectable(true)
+                            .build();
+                        line.add_css_class("note");
+                        help_box.append(&line);
+                    }
+                    let extra = Label::builder()
+                        .label("Type / in an empty input bar to enter command mode. Backspace on an empty command exits; Esc also exits. Ctrl+P pin · Ctrl+Shift+A allow all · Ctrl+M companion · Up/Down history.")
+                        .xalign(0.0)
+                        .wrap(true)
+                        .build();
+                    extra.add_css_class("note");
+                    help_box.append(&extra);
+                    messages_box.append(&help_box);
+                    results_card.set_visible(true);
+                    schedule_region_update();
+                    let adj = adj.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                        adj.set_value(adj.upper());
+                    });
+                }
+                "quit" => {
+                    exit_command_mode();
+                    window.close();
+                }
+                _ => {}
+            }
+        })
+    };
+    let update_command_suggestions: Rc<dyn Fn(&str)> = {
+        let command_flow = command_flow.clone();
+        let execute_command = execute_command.clone();
+        Rc::new(move |prefix: &str| {
+            while let Some(child) = command_flow.first_child() {
+                command_flow.remove(&child);
+            }
+            let matches = slash_command_matches(prefix);
+            if matches.is_empty() {
+                let note = Label::builder()
+                    .label("No matching command — Backspace to exit command mode")
+                    .xalign(0.0)
+                    .build();
+                note.add_css_class("note");
+                command_flow.append(&note);
+                return;
+            }
+            for spec in matches {
+                let label = format!("/{}  ·  {}", spec.name, spec.description);
+                let button = Button::builder().label(&label).build();
+                button.add_css_class("slash-suggestion");
+                button.set_tooltip_text(Some(&format!("Run /{}", spec.name)));
+                let execute_command = execute_command.clone();
+                let name = spec.name;
+                button.connect_clicked(move |_| execute_command(name));
+                command_flow.append(&button);
+            }
+        })
+    };
+
+    // Typing in the entry: a leading '/' enters command mode (the slash is
+    // hidden; Backspace on an empty command exits). Apps mode still filters.
     {
         let refresh_apps = refresh_apps.clone();
         let mode = mode.clone();
-        entry.connect_changed(move |_| {
+        let command_mode = command_mode.clone();
+        let syncing = syncing_command_text.clone();
+        let entry = entry.clone();
+        let bar = bar.clone();
+        let apps_card = apps_card.clone();
+        let results_card = results_card.clone();
+        let command_panel = command_panel.clone();
+        let update_command_suggestions = update_command_suggestions.clone();
+        entry.connect_changed(move |widget| {
+            if syncing.get() {
+                return;
+            }
+            let text = widget.text().to_string();
+            if !command_mode.get() && text.starts_with('/') {
+                let rest = text.strip_prefix('/').unwrap_or("").to_string();
+                command_mode.set(true);
+                bar.add_css_class("command-mode");
+                apps_card.set_visible(false);
+                results_card.set_visible(false);
+                command_panel.set_visible(true);
+                syncing.set(true);
+                widget.set_text(&rest);
+                widget.set_position(-1);
+                syncing.set(false);
+                widget.set_placeholder_text(Some("Type a slash command…"));
+                update_command_suggestions(&rest);
+                return;
+            }
+            if command_mode.get() {
+                update_command_suggestions(&text);
+                return;
+            }
             if *mode.borrow() == Mode::Apps {
                 refresh_apps();
             }
@@ -2873,6 +3596,10 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         let selected = selected.clone();
         let entry = entry.clone();
         let window = window.clone();
+        let command_mode = command_mode.clone();
+        let exit_command_mode = exit_command_mode.clone();
+        let execute_command = execute_command.clone();
+        let update_command_suggestions = update_command_suggestions.clone();
         entry_keys.connect_key_pressed(move |_, keyval, _, modifiers| {
             let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
@@ -2886,12 +3613,33 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 toggle_allow_all();
                 return glib::Propagation::Stop;
             }
-            if matches!(keyval, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
-                && entry.text().trim().eq_ignore_ascii_case("/settings")
-            {
-                entry.set_text("");
-                show_settings_dialog(&window);
-                return glib::Propagation::Stop;
+            if command_mode.get() {
+                if keyval == gtk::gdk::Key::Escape {
+                    exit_command_mode();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(
+                    keyval,
+                    gtk::gdk::Key::BackSpace | gtk::gdk::Key::Delete
+                ) && entry.text().is_empty()
+                {
+                    exit_command_mode();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(keyval, gtk::gdk::Key::Tab | gtk::gdk::Key::ISO_Left_Tab) {
+                    exit_command_mode();
+                    toggle_mode();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(keyval, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                    let text = entry.text();
+                    if let Some(spec) = resolve_slash_command(&text) {
+                        execute_command(spec.name);
+                    } else {
+                        update_command_suggestions(&text);
+                    }
+                    return glib::Propagation::Stop;
+                }
             }
             match keyval {
                 gtk::gdk::Key::Tab | gtk::gdk::Key::ISO_Left_Tab => {
@@ -2918,7 +3666,9 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 if *mode.borrow() == Mode::Apps =>
             {
                 if let Some(app_entry) = visible_apps.borrow().get(selected.get()) {
-                    launch_app(&app_entry.app, &window);
+                    if let Some(app) = resolve_app(app_entry) {
+                        launch_app(&app, &window);
+                    }
                 }
                 glib::Propagation::Stop
             }
@@ -2936,13 +3686,31 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         entry.connect_activate(move |entry| {
             if entry.text().trim().eq_ignore_ascii_case("/settings") {
                 entry.set_text("");
-                show_settings_dialog(&window);
+                show_settings_dialog(&window, SettingsTab::General);
             } else if *mode.borrow() == Mode::Ai {
                 submit();
             }
         });
     }
 
+    {
+        let apps = apps.clone();
+        let refresh_apps = refresh_apps.clone();
+        let mode = mode.clone();
+        // Deferred background scan: the window is already visible from the
+        // persisted cache (or empty), then the list updates in place.
+        // gio::AppInfo is not Send: do the refresh on the main loop after the
+        // window is already on screen (a few ms), keeping launch instant.
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            let fresh = load_apps();
+            save_cached_apps(&fresh);
+            *apps.borrow_mut() = fresh;
+            if *mode.borrow() == Mode::Apps {
+                refresh_apps();
+            }
+            glib::ControlFlow::Break
+        });
+    }
     refresh_mode();
 
     window.present();
@@ -3795,6 +4563,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slash_commands_resolve_prefixes_and_ignore_leading_slash() {
+        assert_eq!(resolve_slash_command("settings").unwrap().name, "settings");
+        assert_eq!(resolve_slash_command("/settings").unwrap().name, "settings");
+        assert_eq!(resolve_slash_command("KEYS").unwrap().name, "keys");
+        assert_eq!(resolve_slash_command("cle").unwrap().name, "clear");
+        assert_eq!(resolve_slash_command("  /he ").unwrap().name, "help");
+        assert_eq!(resolve_slash_command("sett").unwrap().name, "settings");
+        assert_eq!(resolve_slash_command("s").unwrap().name, "settings");
+        assert_eq!(resolve_slash_command("c"), None); // clear/cloud are ambiguous
+    }
+
+    #[test]
+    fn slash_command_suggestions_filter_and_include_api_commands() {
+        assert!(slash_command_matches("").len() >= 8);
+        let names: Vec<_> = slash_command_matches("k").iter().map(|s| s.name).collect();
+        assert!(names.contains(&"keys"));
+        let commands: Vec<_> = slash_command_matches("").iter().map(|s| s.name).collect();
+        for expected in ["settings", "keys", "cloud", "clear", "help", "quit"] {
+            assert!(commands.contains(&expected), "missing /{expected}");
+        }
+        assert!(slash_command_matches("zzz").is_empty());
+    }
+
+    #[test]
+    fn settings_tabs_have_stable_stack_names() {
+        assert_eq!(SettingsTab::General.name(), "general");
+        assert_eq!(SettingsTab::CloudAi.name(), "cloud");
+        assert_eq!(SettingsTab::ApiKeys.name(), "keys");
+        assert_eq!(SettingsTab::Tools.name(), "tools");
+    }
+
+    #[test]
     fn tight_list_items_are_preserved() {
         let blocks = parse_markdown(
             "Found many files:\n\n- `a/one.txt`\n- two\n- **three**\n\nWould you like details?",
@@ -4012,7 +4812,7 @@ fn main() {
         println!(
             "Profiles (auto-selected): quick · detailed · deep (thinking on) · creative — prefix a question with /quick, /detailed, /deep or /creative to force one"
         );
-        println!("Type /settings in the input bar to edit API keys (Exa, Kimi/Moonshot, OpenCode Zen) and enable/disable tools");
+        println!("Slash commands: /settings (tabs: General, Cloud AI, API Keys, Tools), /keys, /cloud, /clear, /apps, /ai, /pin, /allow, /help, /quit");
         return;
     }
 
