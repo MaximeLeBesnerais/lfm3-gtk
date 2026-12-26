@@ -12,7 +12,7 @@ use gtk::gdk::prelude::MonitorExt;
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
     EventControllerFocus, EventControllerKey, GestureClick, Image, Label, Orientation, Overlay,
-    PolicyType, ScrolledWindow, SearchEntry, Separator, StackSwitcher, UriLauncher, Window,
+    PolicyType, ScrolledWindow, SearchEntry, Separator, UriLauncher, Window,
 };
 #[allow(deprecated)] // GtkComboBoxText is deprecated in GTK 4.10 but still supported.
 use gtk::ComboBoxText;
@@ -1342,7 +1342,6 @@ fn show_settings_dialog(parent: &ApplicationWindow, initial_tab: SettingsTab) {
         let cloud_check = cloud_check.clone();
         let provider_combo = provider_combo.clone();
         let model_combo = model_combo.clone();
-        let form_error = form_error.clone();
         let pin_check = pin_check.clone();
         let allow_all_check = allow_all_check.clone();
         save_button.connect_clicked(move |_| {
