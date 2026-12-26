@@ -21,7 +21,8 @@ use pulldown_cmark::{CodeBlockKind, Event as MdEvent, HeadingLevel, Options, Par
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -2732,7 +2733,11 @@ fn scroll_to_widget(adj: &gtk::Adjustment, list: &GtkBox, row: &GtkBox) {
     });
 }
 
-fn build_ui(app: &Application) -> ApplicationWindow {
+fn build_ui(
+    app: &Application,
+    start_hidden: bool,
+    ipc_rx: async_channel::Receiver<IpcCommand>,
+) -> ApplicationWindow {
     let provider = CssProvider::new();
     provider.load_from_bytes(&glib::Bytes::from_static(CSS.as_bytes()));
     if let Some(display) = gtk::gdk::Display::default() {
@@ -2769,12 +2774,34 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         .default_width(win_w)
         .default_height(win_h)
         .build();
+    // Resident overlay: closing/hiding the window keeps the process alive so
+    // the next Super+Space summon is instant. Only explicit Quit destroys it.
+    let quitting = Rc::new(Cell::new(false));
+    {
+        let window_for_close = window.clone();
+        let quitting = quitting.clone();
+        window.connect_close_request(move |_| {
+            if quitting.get() {
+                glib::Propagation::Proceed
+            } else {
+                window_for_close.set_visible(false);
+                glib::Propagation::Stop
+            }
+        });
+    }
     let layer_shell_active = {
         let window_ref: &gtk::Window = window.upcast_ref();
         layer_shell::configure_overlay(window_ref)
     };
+    let native_wayland_fullscreen = !layer_shell_active
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var("GDK_BACKEND")
+            .map(|backend| backend.split(':').any(|part| part == "wayland"))
+            .unwrap_or(true);
     if std::env::var_os("LFM3_DEBUG_POS").is_some() {
-        eprintln!("position: layer-shell active={layer_shell_active}");
+        eprintln!(
+            "position: layer-shell active={layer_shell_active} native-wayland-fullscreen={native_wayland_fullscreen}"
+        );
     }
     window.add_css_class("lfm-root");
     let startup_settings = load_settings();
@@ -3555,6 +3582,8 @@ fn build_ui(app: &Application) -> ApplicationWindow {
         let update_input_region = update_input_region.clone();
         let toggle_allow_all = toggle_allow_all.clone();
         let exit_command_mode = exit_command_mode.clone();
+        let quitting = quitting.clone();
+        let app_for_quit = app.clone();
         Rc::new(move |raw: &str| {
             let cmd = raw.trim().trim_start_matches('/').to_ascii_lowercase();
             match cmd.as_str() {
@@ -3644,7 +3673,8 @@ fn build_ui(app: &Application) -> ApplicationWindow {
                 }
                 "quit" => {
                     exit_command_mode();
-                    window.close();
+                    quitting.set(true);
+                    app_for_quit.quit();
                 }
                 _ => {}
             }
@@ -3864,36 +3894,93 @@ fn build_ui(app: &Application) -> ApplicationWindow {
     }
     refresh_mode();
 
-    window.present();
-    // Refresh models.dev metadata only after the overlay is on screen.
+    let show_overlay: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let entry = entry.clone();
+        let schedule_region_update = schedule_region_update.clone();
+        Rc::new(move || {
+            // Native Wayland has no client-side absolute positioning; GNOME
+            // ignores position hints. Fullscreen gives a deterministic
+            // full-monitor transparent surface without XWayland. Layer-shell
+            // compositors already use the anchored layer surface instead.
+            if native_wayland_fullscreen {
+                window.fullscreen();
+            }
+            window.present();
+            if native_wayland_fullscreen {
+                window.fullscreen();
+            }
+            position_overlay(&window);
+            {
+                let window = window.clone();
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    position_overlay(&window);
+                });
+            }
+            {
+                let window = window.clone();
+                glib::timeout_add_local_once(Duration::from_millis(400), move || {
+                    position_overlay(&window);
+                });
+            }
+            {
+                let entry = entry.clone();
+                glib::timeout_add_local_once(Duration::from_millis(40), move || {
+                    entry.grab_focus();
+                });
+            }
+            {
+                let schedule_region_update = schedule_region_update.clone();
+                glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    schedule_region_update();
+                });
+            }
+        })
+    };
+
+    // Refresh models.dev metadata in the background after startup.
     glib::timeout_add_local_once(Duration::from_millis(800), || {
         cloud::spawn_refresh_if_stale();
     });
-    position_overlay(&window);
+
+    // IPC commands from the hotkey/launcher: toggle or show the existing
+    // overlay instead of paying process + GTK startup on every summon.
     {
         let window = window.clone();
-        glib::timeout_add_local_once(Duration::from_millis(150), move || {
-            position_overlay(&window);
+        let show_overlay = show_overlay.clone();
+        let quitting = quitting.clone();
+        let app = app.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(command) = ipc_rx.recv().await {
+                match command {
+                    IpcCommand::Toggle => {
+                        if window.is_visible() {
+                            window.close();
+                        } else {
+                            show_overlay();
+                        }
+                    }
+                    IpcCommand::Show => show_overlay(),
+                    IpcCommand::Hide => window.close(),
+                    IpcCommand::Quit => {
+                        quitting.set(true);
+                        app.quit();
+                    }
+                    IpcCommand::Noop => {}
+                }
+            }
         });
     }
-    {
-        let window = window.clone();
-        glib::timeout_add_local_once(Duration::from_millis(400), move || {
-            position_overlay(&window);
-        });
+
+    if !start_hidden {
+        show_overlay();
     }
-    glib::timeout_add_local_once(Duration::from_millis(80), move || {
-        entry.grab_focus();
-    });
-    glib::timeout_add_local_once(Duration::from_millis(300), move || {
-        schedule_region_update();
-    });
     window
 }
 
 /// Resize/move the X11/XWayland window to cover the desktop work area. On
-/// native Wayland this is a no-op; the app forces the X11 GDK backend when
-/// DISPLAY is available so it can be placed.
+/// native Wayland this is a no-op: layer-shell covers the output when supported,
+/// otherwise the overlay uses native Wayland fullscreen.
 fn position_overlay(window: &ApplicationWindow) {
     let debug = std::env::var_os("LFM3_DEBUG_POS").is_some();
     let Some(surface) = window.surface() else {
@@ -4925,13 +5012,90 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IpcCommand {
+    Toggle,
+    Show,
+    Hide,
+    Quit,
+    Noop,
+}
+
+fn ipc_socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join("lfm3-gtk.sock")
+}
+
+/// Send a command to the already-running resident overlay. Returns false when
+/// no instance is listening (so the caller should start normally).
+fn send_ipc_command(command: &str) -> bool {
+    let Ok(mut stream) = UnixStream::connect(ipc_socket_path()) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    stream
+        .write_all(command.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .is_ok()
+}
+
+/// Listen for show/hide/toggle/quit commands from subsequent hotkey launches.
+fn spawn_ipc_server(sender: async_channel::Sender<IpcCommand>) -> Option<PathBuf> {
+    let path = ipc_socket_path();
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    let listener = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("Could not listen on {}: {err}", path.display());
+            return None;
+        }
+    };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let mut buffer = [0u8; 32];
+            let Ok(count) = stream.read(&mut buffer) else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&buffer[..count]).trim().to_ascii_lowercase();
+            let command = match raw.as_str() {
+                "show" | "open" => IpcCommand::Show,
+                "hide" | "close" => IpcCommand::Hide,
+                "toggle" => IpcCommand::Toggle,
+                "quit" | "exit" => IpcCommand::Quit,
+                _ => IpcCommand::Noop,
+            };
+            if sender.send_blocking(command).is_err() {
+                break;
+            }
+        }
+    });
+    Some(path)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Use the native Wayland backend when available (faster, proper
-    // compositor integration). X11 is only used on X11 sessions; native
-    // Wayland can be centered via the compositor/hint, not positioned.
-    if std::env::var_os("DISPLAY").is_some()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    // Prefer native Wayland whenever the session provides a Wayland display
+    // (even if a parent shell exported GDK_BACKEND=x11). X11 is used only on
+    // X11 sessions or when explicitly forced with LFM3_FORCE_X11=1.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("LFM3_FORCE_X11").is_none()
+    {
+        std::env::set_var("GDK_BACKEND", "wayland");
+    } else if std::env::var_os("DISPLAY").is_some()
+        && (std::env::var_os("WAYLAND_DISPLAY").is_none()
+            || std::env::var_os("LFM3_FORCE_X11").is_some())
         && std::env::var_os("GDK_BACKEND").is_none()
     {
         std::env::set_var("GDK_BACKEND", "x11");
@@ -4974,7 +5138,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("--help")
         || args.first().map(String::as_str) == Some("-h")
     {
-        println!("Usage: lfm3-gtk               # open the overlay input bar");
+        println!("Usage: lfm3-gtk               # toggle the overlay input bar");
+        println!("       lfm3-gtk --toggle      # toggle show/hide on the resident overlay");
+        println!("       lfm3-gtk --show        # show the resident overlay");
+        println!("       lfm3-gtk --hide        # hide the resident overlay");
+        println!("       lfm3-gtk --service     # start resident hidden (for autostart)");
+        println!("       lfm3-gtk --quit        # quit the resident overlay");
         println!("       lfm3-gtk --companion   # open the history / actions companion");
         println!("       lfm3-gtk --ask Q…     # ask one question in the terminal");
         println!(
@@ -4987,36 +5156,65 @@ fn main() {
         return;
     }
 
-    // XWayland allows placing the window at the bottom-left and gives us a
-    // composited ARGB surface for the transparent background. GNOME's native
-    // Wayland session does not let regular clients choose their position.
-    // Use the native Wayland backend when available (faster, proper
-    // compositor integration). X11 is only used on X11 sessions; native
-    // Wayland can be centered via the compositor/hint, not positioned.
-    if std::env::var_os("DISPLAY").is_some()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::env::var_os("GDK_BACKEND").is_none()
-    {
-        std::env::set_var("GDK_BACKEND", "x11");
+    // Resident overlay commands. When an overlay is already running, the
+    // hotkey invocation just sends an IPC command and exits immediately.
+    let mut start_hidden = false;
+    match args.first().map(String::as_str) {
+        Some("--service") | Some("--daemon") => {
+            if send_ipc_command("noop") {
+                return;
+            }
+            start_hidden = true;
+        }
+        Some("--toggle") => {
+            if send_ipc_command("toggle") {
+                return;
+            }
+        }
+        Some("--show") => {
+            if send_ipc_command("show") {
+                return;
+            }
+        }
+        Some("--hide") => {
+            let _ = send_ipc_command("hide");
+            return;
+        }
+        Some("--quit") => {
+            let _ = send_ipc_command("quit");
+            return;
+        }
+        None => {
+            if send_ipc_command("toggle") {
+                return;
+            }
+        }
+        Some(_) => {}
     }
 
-    // Launcher overlay: skip GApplication's D-Bus single-instance wait.
-    // A second Super+Space launch while open is rare and more launches opening
-    // a fresh overlay is preferable to ~200-350ms D-Bus startup latency.
+    let (ipc_tx, ipc_rx) = async_channel::unbounded();
+    let socket_path = spawn_ipc_server(ipc_tx);
+
+    // Launcher overlay: skip GApplication's D-Bus single-instance wait. Our
+    // own Unix-socket IPC handles toggling the resident process.
     let app = Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let window_holder: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    let ipc_rx_for_activate = ipc_rx.clone();
     app.connect_activate(move |app| {
         if let Some(window) = window_holder.borrow().as_ref() {
-            // Already open (second launch via hotkey/launcher): bring it back.
             window.present();
             position_overlay(window);
             return;
         }
-        let window = build_ui(app);
+        let window = build_ui(app, start_hidden, ipc_rx_for_activate.clone());
         *window_holder.borrow_mut() = Some(window);
     });
-    let _ = app.run();
+    let clean_args = ["lfm3-gtk"];
+    let _ = app.run_with_args(&clean_args);
+    if let Some(path) = socket_path {
+        let _ = fs::remove_file(path);
+    }
 }

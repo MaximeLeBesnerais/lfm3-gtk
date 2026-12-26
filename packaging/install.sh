@@ -70,7 +70,7 @@ if [ "$(readlink -f -- "$SRC" 2>/dev/null || true)" != "$(readlink -f -- "$DEST"
         "$SRC/lfm3-gtk.desktop" "$SRC/lfm3-companion.desktop" \
         "$SRC/VERSION" "$SRC/LICENSE" "$SRC/README.md" "$TMP/"
     cp -p "$SRC/packaging/lfm3.service.example" "$TMP/packaging/"
-    for extra in download-models.py lfm3-auto-update lfm3-auto-update.service lfm3-auto-update.timer; do
+    for extra in download-models.py lfm3-auto-update lfm3-auto-update.service lfm3-auto-update.timer lfm3-gtk.service; do
         if [ -f "$SRC/packaging/$extra" ]; then
             cp -p "$SRC/packaging/$extra" "$TMP/packaging/"
         fi

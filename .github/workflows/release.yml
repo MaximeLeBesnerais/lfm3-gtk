@@ -89,6 +89,7 @@ jobs:
           install -m644 lfm3-gtk.desktop "$ROOT/lfm3-gtk.desktop"
           install -m644 packaging/lfm3-companion.desktop "$ROOT/lfm3-companion.desktop"
           install -m644 packaging/lfm3.service.example "$ROOT/packaging/lfm3.service.example"
+          install -m644 packaging/lfm3-gtk.service "$ROOT/packaging/lfm3-gtk.service"
           install -m755 packaging/lfm3-auto-update "$ROOT/packaging/lfm3-auto-update"
           install -m644 packaging/lfm3-auto-update.service "$ROOT/packaging/lfm3-auto-update.service"
           install -m644 packaging/lfm3-auto-update.timer "$ROOT/packaging/lfm3-auto-update.timer"

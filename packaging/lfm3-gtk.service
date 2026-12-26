@@ -1,0 +1,22 @@
+# User-level systemd unit for the resident LFM3 Ask overlay.
+# Install for the current user:
+#   mkdir -p ~/.config/systemd/user
+#   install -m644 packaging/lfm3-gtk.service ~/.config/systemd/user/lfm3-gtk.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now lfm3-gtk.service
+#
+# The overlay starts hidden and listens on $XDG_RUNTIME_DIR/lfm3-gtk.sock.
+# `lfm3-gtk` (Super+Space) toggles the existing window instantly over IPC.
+[Unit]
+Description=LFM3 Ask resident overlay
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lfm3-gtk --service
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

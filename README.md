@@ -360,8 +360,8 @@ to `~/.local/bin` and `~/.local/share/applications`, updating `Exec=` paths).
 
 Published releases provide `lfm3-linux-x86_64.tar.gz` (binary, wrappers
 `lfm3-companion` and `lfm3-ask`, desktop entries, `packaging/lfm3.service.example`,
-optional `packaging/download-models.py` / updater units, `install.sh`, `VERSION`,
-`LICENSE`, `README.md`) and `SHA256SUMS` on GitHub.
+optional `packaging/download-models.py` / updater / resident-overlay units,
+`install.sh`, `VERSION`, `LICENSE`, `README.md`) and `SHA256SUMS` on GitHub.
 Download, verify and install under `~/.local`:
 
 ```bash
@@ -395,6 +395,22 @@ systemctl --user daemon-reload
 # Enable once a release is published:
 # systemctl --user enable --now lfm3-auto-update.timer
 ```
+
+### Resident overlay service (optional)
+
+The overlay can stay running in the background and only show/hide its window,
+so Super+Space toggles it over IPC instead of starting a new process each time:
+
+```bash
+install -Dm644 packaging/lfm3-gtk.service ~/.config/systemd/user/lfm3-gtk.service
+systemctl --user daemon-reload
+systemctl --user enable --now lfm3-gtk.service
+```
+
+`lfm3-gtk` toggles the resident overlay; `lfm3-gtk --show`, `--hide`, `--service`
+(start hidden for autostart) and `--quit` are also available. Native Wayland is
+preferred (layer-shell when the compositor supports it, otherwise fullscreen);
+`LFM3_FORCE_X11=1` forces the X11/XWayland path.
 
 ### Model provisioning
 
