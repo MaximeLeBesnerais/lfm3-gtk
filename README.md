@@ -409,8 +409,9 @@ systemctl --user enable --now lfm3-gtk.service
 
 `lfm3-gtk` toggles the resident overlay; `lfm3-gtk --show`, `--hide`, `--service`
 (start hidden for autostart) and `--quit` are also available. Native Wayland is
-preferred (layer-shell when the compositor supports it, otherwise fullscreen);
-`LFM3_FORCE_X11=1` forces the X11/XWayland path.
+preferred (layer-shell when the compositor supports it, otherwise a regular
+borderless ARGB window — not xdg fullscreen, which GNOME backs with an opaque
+black curtain); `LFM3_FORCE_X11=1` forces the X11/XWayland path.
 
 ### Model provisioning
 

@@ -2793,14 +2793,14 @@ fn build_ui(
         let window_ref: &gtk::Window = window.upcast_ref();
         layer_shell::configure_overlay(window_ref)
     };
-    let native_wayland_fullscreen = !layer_shell_active
+    let native_wayland_fallback = !layer_shell_active
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
         && std::env::var("GDK_BACKEND")
             .map(|backend| backend.split(':').any(|part| part == "wayland"))
             .unwrap_or(true);
     if std::env::var_os("LFM3_DEBUG_POS").is_some() {
         eprintln!(
-            "position: layer-shell active={layer_shell_active} native-wayland-fullscreen={native_wayland_fullscreen}"
+            "position: layer-shell active={layer_shell_active} native-wayland-borderless={native_wayland_fallback}"
         );
     }
     window.add_css_class("lfm-root");
@@ -3899,17 +3899,14 @@ fn build_ui(
         let entry = entry.clone();
         let schedule_region_update = schedule_region_update.clone();
         Rc::new(move || {
-            // Native Wayland has no client-side absolute positioning; GNOME
-            // ignores position hints. Fullscreen gives a deterministic
-            // full-monitor transparent surface without XWayland. Layer-shell
-            // compositors already use the anchored layer surface instead.
-            if native_wayland_fullscreen {
-                window.fullscreen();
-            }
+            // Native Wayland has no client-side absolute positioning. Avoid
+            // xdg_toplevel fullscreen on GNOME: Mutter backs fullscreen
+            // surfaces with an opaque black direct-scanout curtain, hiding
+            // ARGB transparency. A regular borderless window sized to the
+            // monitor/work area is centered by the compositor and stays
+            // transparent. Layer-shell compositors use the anchored surface.
+            let _ = native_wayland_fallback;
             window.present();
-            if native_wayland_fullscreen {
-                window.fullscreen();
-            }
             position_overlay(&window);
             {
                 let window = window.clone();
@@ -3980,7 +3977,8 @@ fn build_ui(
 
 /// Resize/move the X11/XWayland window to cover the desktop work area. On
 /// native Wayland this is a no-op: layer-shell covers the output when supported,
-/// otherwise the overlay uses native Wayland fullscreen.
+/// otherwise the overlay is a regular borderless ARGB window (no xdg fullscreen,
+/// because GNOME renders an opaque black curtain behind fullscreen surfaces).
 fn position_overlay(window: &ApplicationWindow) {
     let debug = std::env::var_os("LFM3_DEBUG_POS").is_some();
     let Some(surface) = window.surface() else {
